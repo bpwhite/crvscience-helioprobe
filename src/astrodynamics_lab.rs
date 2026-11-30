@@ -28,6 +28,7 @@ use crate::physics::{
     kepler_state_ecliptic_km, stumpff_c_s, Vec3d, AU_KM, EARTH_RADIUS_KM, GM_EARTH_KM3_S2,
     GM_SUN_KM3_S2, LEO_ALTITUDE_KM,
 };
+use crate::probes::PropulsionBus;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -51,6 +52,127 @@ pub struct PorkchopGrid {
     pub best_c3_km2_s2: f64,
     pub synodic_period_days: f64,
     pub phase_error_deg: f64,
+}
+
+impl PorkchopGrid {
+    /// Export the full `(departure_offset_days, tof_days)` Porkchop matrix to RFC 4180 CSV.
+    pub fn to_csv(&self, target_id: &str) -> String {
+        let mut out = String::from("target_id,row,col,dep_offset_days,tof_days,dv_km_s,c3_km2_s2,is_optimum\n");
+        for (r_idx, &tof) in self.tof_days.iter().enumerate() {
+            for (c_idx, &dep) in self.dep_offsets_days.iter().enumerate() {
+                let idx = r_idx * self.cols + c_idx;
+                let dv = self.dv_km_s.get(idx).copied().unwrap_or(0.0);
+                let c3 = self.c3_km2_s2.get(idx).copied().unwrap_or(0.0);
+                let is_opt = r_idx == self.best_row && c_idx == self.best_col;
+                out.push_str(&format!(
+                    "{},{},{},{:.2},{:.2},{:.4},{:.3},{}\n",
+                    target_id, r_idx, c_idx, dep, tof, dv, c3, is_opt
+                ));
+            }
+        }
+        out
+    }
+
+    /// Export the Porkchop optimum and `(departure_offset, tof, dv, c3)` contour matrix to pretty JSON.
+    pub fn to_json_pretty(&self, target_id: &str) -> Result<String, serde_json::Error> {
+        #[derive(Serialize)]
+        struct PorkchopCellJson {
+            dep_offset_days: f64,
+            tof_days: f64,
+            dv_km_s: f64,
+            c3_km2_s2: f64,
+        }
+        #[derive(Serialize)]
+        struct PorkchopJson<'a> {
+            target_id: &'a str,
+            cols: usize,
+            rows: usize,
+            synodic_period_days: f64,
+            phase_error_deg: f64,
+            best_dep_offset_days: f64,
+            best_tof_days: f64,
+            min_dv_km_s: f64,
+            max_dv_km_s: f64,
+            best_c3_km2_s2: f64,
+            cells: Vec<PorkchopCellJson>,
+        }
+        let mut cells = Vec::with_capacity(self.cols * self.rows);
+        for (r_idx, &tof) in self.tof_days.iter().enumerate() {
+            for (c_idx, &dep) in self.dep_offsets_days.iter().enumerate() {
+                let idx = r_idx * self.cols + c_idx;
+                cells.push(PorkchopCellJson {
+                    dep_offset_days: dep,
+                    tof_days: tof,
+                    dv_km_s: self.dv_km_s.get(idx).copied().unwrap_or(0.0),
+                    c3_km2_s2: self.c3_km2_s2.get(idx).copied().unwrap_or(0.0),
+                });
+            }
+        }
+        let payload = PorkchopJson {
+            target_id,
+            cols: self.cols,
+            rows: self.rows,
+            synodic_period_days: self.synodic_period_days,
+            phase_error_deg: self.phase_error_deg,
+            best_dep_offset_days: self.best_dep_offset_days,
+            best_tof_days: self.best_tof_days,
+            min_dv_km_s: self.min_dv_km_s,
+            max_dv_km_s: self.max_dv_km_s,
+            best_c3_km2_s2: self.best_c3_km2_s2,
+            cells,
+        };
+        serde_json::to_string_pretty(&payload)
+    }
+}
+
+/// Tsiolkovsky rocket-equation propellant & payload mass-budget summary for a propulsion bus.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TsiolkovskyMassBudget {
+    pub bus_label: String,
+    pub specific_impulse_s: f64,
+    pub exhaust_vel_km_s: f64,
+    pub delta_v_km_s: f64,
+    pub mass_ratio: f64,
+    pub propellant_mass_fraction: f64,
+    pub inert_tankage_fraction: f64,
+    pub payload_mass_fraction: f64,
+    pub feasibility: String,
+}
+
+/// Standard Earth gravity `g_0` in `km/s^2`.
+pub const STANDARD_GRAVITY_KM_S2: f64 = 9.80665e-3;
+
+/// Computes exact single-stage Tsiolkovsky mass ratio `m0 / mf = exp(dV / (Isp * g0))`,
+/// propellant mass fraction, structural inert penalty, and remaining payload fraction.
+pub fn compute_tsiolkovsky_mass_budget(dv_km_s: f64, bus: PropulsionBus) -> TsiolkovskyMassBudget {
+    let isp = bus.specific_impulse_s().max(1.0);
+    let ve = isp * STANDARD_GRAVITY_KM_S2;
+    let dv = dv_km_s.max(0.0);
+    let exponent = (dv / ve).min(30.0);
+    let mass_ratio = exponent.exp();
+    let propellant_mass_fraction = (1.0 - (-exponent).exp()).clamp(0.0, 1.0);
+    let eps = bus.structural_inert_fraction().clamp(0.0, 0.9);
+    let inert_tankage_fraction = (eps / (1.0 - eps)) * propellant_mass_fraction;
+    let payload_mass_fraction = (1.0 - propellant_mass_fraction - inert_tankage_fraction).max(0.0);
+    let feasibility = if payload_mass_fraction > 0.08 {
+        "Single-Stage Nominal".to_string()
+    } else if payload_mass_fraction > 0.0 {
+        "Marginal Single-Stage".to_string()
+    } else {
+        "Multi-Stage / High-Isp Required".to_string()
+    };
+
+    TsiolkovskyMassBudget {
+        bus_label: bus.label().to_string(),
+        specific_impulse_s: isp,
+        exhaust_vel_km_s: ve,
+        delta_v_km_s: dv,
+        mass_ratio,
+        propellant_mass_fraction,
+        inert_tankage_fraction,
+        payload_mass_fraction,
+        feasibility,
+    }
 }
 
 fn effective_heliocentric_body<'a>(
@@ -733,6 +855,12 @@ pub struct MissionBudgetTargetRow {
     pub assisted_dv_km_s: Option<f64>,
     pub dv_saved_km_s: f64,
     pub assisted_flight_days: Option<f64>,
+    #[serde(default)]
+    pub propellant_frac_chemical: f64,
+    #[serde(default)]
+    pub propellant_frac_ion: f64,
+    #[serde(default)]
+    pub propellant_frac_rtg: f64,
 }
 
 /// Multi-target Hohmann / Sun–Earth L2 transfer delta-v & time-of-flight mission budget comparator.
@@ -797,6 +925,14 @@ pub fn compute_multi_target_transfer_budget(
                 None => (None, None, 0.0, None),
             };
 
+        let eff_dv = assisted_dv_km_s.unwrap_or(sol.total_delta_v_km_s);
+        let prop_chem = compute_tsiolkovsky_mass_budget(eff_dv, PropulsionBus::ChemicalCentaur)
+            .propellant_mass_fraction;
+        let prop_ion = compute_tsiolkovsky_mass_budget(eff_dv, PropulsionBus::SolarElectricIon)
+            .propellant_mass_fraction;
+        let prop_rtg = compute_tsiolkovsky_mass_budget(eff_dv, PropulsionBus::RtgNuclearElectric)
+            .propellant_mass_fraction;
+
         rows.push(MissionBudgetTargetRow {
             target_id: target.id.clone(),
             target_name: target.name.clone(),
@@ -811,6 +947,9 @@ pub fn compute_multi_target_transfer_budget(
             assisted_dv_km_s,
             dv_saved_km_s,
             assisted_flight_days,
+            propellant_frac_chemical: prop_chem,
+            propellant_frac_ion: prop_ion,
+            propellant_frac_rtg: prop_rtg,
         });
     }
 
@@ -825,11 +964,11 @@ pub fn compute_multi_target_transfer_budget(
 impl MissionTransferBudgetReport {
     pub fn to_csv(&self) -> String {
         let mut out = String::from(
-            "target_id,target_name,category,regime,semi_major_axis_au,transfer_dv_km_s,c3_km2_s2,time_of_flight_days,capture_orbit_vel_km_s,best_assist_body,assisted_dv_km_s,dv_saved_km_s,assisted_flight_days\n",
+            "target_id,target_name,category,regime,semi_major_axis_au,transfer_dv_km_s,c3_km2_s2,time_of_flight_days,capture_orbit_vel_km_s,best_assist_body,assisted_dv_km_s,dv_saved_km_s,assisted_flight_days,propellant_frac_chemical,propellant_frac_ion,propellant_frac_rtg\n",
         );
         for r in &self.rows {
             out.push_str(&format!(
-                "{},\"{}\",{},\"{}\",{:.4},{:.3},{:.2},{:.1},{:.3},{},{},{:.3},{}\n",
+                "{},\"{}\",{},\"{}\",{:.4},{:.3},{:.2},{:.1},{:.3},{},{},{:.3},{},{:.4},{:.4},{:.4}\n",
                 r.target_id,
                 r.target_name,
                 r.category,
@@ -847,6 +986,9 @@ impl MissionTransferBudgetReport {
                 r.assisted_flight_days
                     .map(|v| format!("{v:.1}"))
                     .unwrap_or_else(|| "na".into()),
+                r.propellant_frac_chemical,
+                r.propellant_frac_ion,
+                r.propellant_frac_rtg,
             ));
         }
         out
@@ -926,5 +1068,36 @@ mod tests {
         let parsed: MissionTransferBudgetReport =
             serde_json::from_str(&json_str).expect("deserialize budget JSON");
         assert_eq!(parsed.rows.len(), report.rows.len());
+    }
+
+    #[test]
+    fn tsiolkovsky_mass_budget_and_porkchop_exports_are_physically_exact() {
+        let saturn_dv = 11.52;
+        let chem = compute_tsiolkovsky_mass_budget(saturn_dv, PropulsionBus::ChemicalCentaur);
+        let ion = compute_tsiolkovsky_mass_budget(saturn_dv, PropulsionBus::SolarElectricIon);
+        let rtg = compute_tsiolkovsky_mass_budget(saturn_dv, PropulsionBus::RtgNuclearElectric);
+        let fusion = compute_tsiolkovsky_mass_budget(saturn_dv, PropulsionBus::LaserSailFusion);
+
+        let expected_chem_prop =
+            1.0 - (-saturn_dv / (450.0 * STANDARD_GRAVITY_KM_S2)).exp();
+        assert!((chem.propellant_mass_fraction - expected_chem_prop).abs() < 1e-12);
+        assert_eq!(chem.payload_mass_fraction, 0.0);
+        assert!(chem.feasibility.contains("Multi-Stage"));
+
+        assert!(ion.propellant_mass_fraction < chem.propellant_mass_fraction);
+        assert!(rtg.propellant_mass_fraction < ion.propellant_mass_fraction);
+        assert!(fusion.propellant_mass_fraction < rtg.propellant_mass_fraction);
+        assert!(ion.payload_mass_fraction > 0.50);
+        assert_eq!(ion.feasibility, "Single-Stage Nominal");
+
+        let catalog = bootstrap_catalog();
+        let mars = catalog.iter().find(|b| b.id == "mars").expect("mars");
+        let grid = compute_porkchop_grid(mars, &catalog, 9814.5, 10, 8);
+        let csv = grid.to_csv("mars");
+        assert_eq!(csv.lines().count(), 81);
+        assert!(csv.contains("dep_offset_days,tof_days,dv_km_s,c3_km2_s2,is_optimum"));
+        let json = grid.to_json_pretty("mars").expect("porkchop JSON");
+        let val: serde_json::Value = serde_json::from_str(&json).expect("parse porkchop JSON");
+        assert_eq!(val["cells"].as_array().map(|a| a.len()), Some(80));
     }
 }

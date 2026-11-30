@@ -84,6 +84,26 @@ impl PropulsionBus {
             self.relativistic_beta()
         }
     }
+
+    /// Characteristic vacuum specific impulse `I_sp` in seconds for Tsiolkovsky mass-ratio budgeting.
+    pub fn specific_impulse_s(self) -> f64 {
+        match self {
+            Self::ChemicalCentaur => 450.0,
+            Self::SolarElectricIon => 3200.0,
+            Self::RtgNuclearElectric => 5500.0,
+            Self::LaserSailFusion => 120_000.0,
+        }
+    }
+
+    /// Structural tankage / propulsion dry-mass inert fraction `epsilon = m_inert / (m_inert + m_prop)`.
+    pub fn structural_inert_fraction(self) -> f64 {
+        match self {
+            Self::ChemicalCentaur => 0.09,
+            Self::SolarElectricIon => 0.14,
+            Self::RtgNuclearElectric => 0.18,
+            Self::LaserSailFusion => 0.22,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

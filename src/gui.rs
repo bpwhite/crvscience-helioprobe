@@ -20,7 +20,8 @@
 
 use crate::astrodynamics_lab::{
     compute_gravity_assist, compute_multi_target_transfer_budget,
-    compute_porkchop_grid_with_offsets, PorkchopGrid, ASSIST_CANDIDATE_IDS,
+    compute_porkchop_grid_with_offsets, compute_tsiolkovsky_mass_budget, PorkchopGrid,
+    ASSIST_CANDIDATE_IDS,
 };
 use crate::catalog::{bootstrap_catalog, BodyCategory, CelestialBody, ScanBand};
 use crate::gamification::{AchievementDef, CampaignState, SaveDatabase, ACHIEVEMENTS};
@@ -454,6 +455,7 @@ pub struct HelioProbeApp {
     pub command_palette_open: bool,
     command_palette_just_opened: bool,
     command_palette_query: String,
+    pub command_palette_cursor: usize,
 }
 
 impl HelioProbeApp {
@@ -527,6 +529,7 @@ impl HelioProbeApp {
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
+            command_palette_cursor: 0,
         }
     }
 
@@ -576,6 +579,7 @@ impl HelioProbeApp {
             command_palette_open: false,
             command_palette_just_opened: false,
             command_palette_query: String::new(),
+            command_palette_cursor: 0,
         }
     }
 
@@ -854,6 +858,9 @@ impl HelioProbeApp {
         if toggle_palette {
             self.command_palette_open = !self.command_palette_open;
             self.command_palette_just_opened = self.command_palette_open;
+            if self.command_palette_open {
+                self.command_palette_cursor = 0;
+            }
         }
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             if self.command_palette_open {
@@ -1217,6 +1224,9 @@ impl HelioProbeApp {
                 {
                     self.command_palette_open = !self.command_palette_open;
                     self.command_palette_just_opened = self.command_palette_open;
+                    if self.command_palette_open {
+                        self.command_palette_cursor = 0;
+                    }
                 }
             });
         });
@@ -2120,6 +2130,15 @@ impl HelioProbeApp {
                                 }
                                 ui.small(format!("{:.1}..{:.1} km/s", grid.min_dv_km_s, grid.max_dv_km_s));
                             });
+                            let mut porkchop_export_csv: Option<bool> = None;
+                            ui.horizontal(|ui| {
+                                if ui.small_button("Export Porkchop CSV...").clicked() {
+                                    porkchop_export_csv = Some(true);
+                                }
+                                if ui.small_button("Export Porkchop JSON...").clicked() {
+                                    porkchop_export_csv = Some(false);
+                                }
+                            });
                             if let Some(win) = self.scheduled_window.clone() {
                                 if win.target_id == target.id {
                                     ui.horizontal_wrapped(|ui| {
@@ -2143,6 +2162,79 @@ impl HelioProbeApp {
                                     });
                                 }
                             }
+
+                            let eff_dv = self
+                                .scheduled_window
+                                .as_ref()
+                                .filter(|w| w.target_id == target.id)
+                                .map(|w| w.dv_km_s)
+                                .unwrap_or(grid.min_dv_km_s);
+                            if let Some(as_csv) = porkchop_export_csv {
+                                let ext = if as_csv { "csv" } else { "json" };
+                                let fname = format!("helioprobe_porkchop_{}.{ext}", target.id);
+                                if let Some(path) = rfd::FileDialog::new()
+                                    .set_title("Export 3D Lambert Porkchop Matrix")
+                                    .add_filter(if as_csv { "CSV Matrix" } else { "JSON Matrix" }, &[ext])
+                                    .set_file_name(fname)
+                                    .save_file()
+                                {
+                                    let content = if as_csv {
+                                        Ok(grid.to_csv(&target.id))
+                                    } else {
+                                        grid.to_json_pretty(&target.id)
+                                    };
+                                    match content.and_then(|body| {
+                                        std::fs::write(&path, body).map_err(serde_json::Error::io)
+                                    }) {
+                                        Ok(()) => self.set_toast(format!(
+                                            "Exported {} Porkchop {} -> {}",
+                                            target.name,
+                                            ext.to_ascii_uppercase(),
+                                            path.display()
+                                        )),
+                                        Err(e) => self.set_toast(format!("Porkchop export failed: {e}")),
+                                    }
+                                }
+                            }
+
+                            ui.separator();
+                            ui.strong(format!(
+                                "Tsiolkovsky Propellant & Payload Budget @ {:.2} km/s",
+                                eff_dv
+                            ));
+                            egui::Grid::new("helioprobe_tsiolkovsky_grid")
+                                .striped(true)
+                                .spacing([8.0, 2.0])
+                                .show(ui, |ui| {
+                                    ui.small(egui::RichText::new("Propulsion Bus").strong());
+                                    ui.small(egui::RichText::new("Isp").strong());
+                                    ui.small(egui::RichText::new("Prop%").strong());
+                                    ui.small(egui::RichText::new("Pay%").strong());
+                                    ui.small(egui::RichText::new("Status").strong());
+                                    ui.end_row();
+                                    for bus in PropulsionBus::ALL {
+                                        let b = compute_tsiolkovsky_mass_budget(eff_dv, bus);
+                                        let short_bus = match bus {
+                                            PropulsionBus::ChemicalCentaur => "Chemical",
+                                            PropulsionBus::SolarElectricIon => "Hall Ion",
+                                            PropulsionBus::RtgNuclearElectric => "RTG NEP",
+                                            PropulsionBus::LaserSailFusion => "Laser/Fus",
+                                        };
+                                        ui.small(short_bus);
+                                        ui.small(format!("{:.0}s", b.specific_impulse_s));
+                                        ui.small(format!("{:.1}%", b.propellant_mass_fraction * 100.0));
+                                        ui.small(format!("{:.1}%", b.payload_mass_fraction * 100.0));
+                                        let col = if b.payload_mass_fraction > 0.08 {
+                                            egui::Color32::from_rgb(110, 245, 175)
+                                        } else if b.payload_mass_fraction > 0.0 {
+                                            egui::Color32::from_rgb(250, 204, 21)
+                                        } else {
+                                            egui::Color32::from_rgb(248, 113, 113)
+                                        };
+                                        ui.colored_label(col, b.feasibility);
+                                        ui.end_row();
+                                    }
+                                });
 
                             ui.separator();
                             ui.strong("Patched-Conic Gravity-Assist Slingshot Candidates");
@@ -3304,6 +3396,36 @@ impl HelioProbeApp {
         }
     }
 
+    fn export_porkchop_file(&mut self, catalog: &[CelestialBody], as_csv: bool) {
+        let Some(target) = catalog.iter().find(|b| b.id == self.selected_body_id).cloned() else {
+            return;
+        };
+        let grid = self.memoized_porkchop_grid(&target, catalog, 28, 20);
+        let ext = if as_csv { "csv" } else { "json" };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export 3D Lambert Porkchop Matrix")
+            .add_filter(if as_csv { "CSV Matrix" } else { "JSON Matrix" }, &[ext])
+            .set_file_name(format!("helioprobe_porkchop_{}.{ext}", target.id))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(grid.to_csv(&target.id))
+            } else {
+                grid.to_json_pretty(&target.id)
+            };
+            match content.and_then(|body| std::fs::write(&path, body).map_err(serde_json::Error::io))
+            {
+                Ok(()) => self.set_toast(format!(
+                    "Exported {} Porkchop {} -> {}",
+                    target.name,
+                    ext.to_ascii_uppercase(),
+                    path.display()
+                )),
+                Err(e) => self.set_toast(format!("Porkchop export failed: {e}")),
+            }
+        }
+    }
+
     fn build_palette_entries(&self, catalog: &[CelestialBody]) -> Vec<HelioPaletteEntry> {
         let mut entries = vec![
             HelioPaletteEntry {
@@ -3396,6 +3518,18 @@ impl HelioProbeApp {
             },
             HelioPaletteEntry {
                 category: "Export",
+                title: "Export Active Target Porkchop Grid CSV...".into(),
+                subtitle: "Save 3D Lambert departure-offset x TOF dV/C3 matrix as CSV".into(),
+                action: HelioPaletteAction::ExportPorkchopCsv,
+            },
+            HelioPaletteEntry {
+                category: "Export",
+                title: "Export Active Target Porkchop Grid JSON...".into(),
+                subtitle: "Save 3D Lambert Porkchop optimum and full contour cells as JSON".into(),
+                action: HelioPaletteAction::ExportPorkchopJson,
+            },
+            HelioPaletteEntry {
+                category: "Export",
                 title: "Export Campaign Save JSON...".into(),
                 subtitle: "Write portable JSON campaign state to disk".into(),
                 action: HelioPaletteAction::ExportCampaignJson,
@@ -3469,6 +3603,12 @@ impl HelioProbeApp {
             HelioPaletteAction::ExportBudgetJson => {
                 self.export_budget_file(catalog, false);
             }
+            HelioPaletteAction::ExportPorkchopCsv => {
+                self.export_porkchop_file(catalog, true);
+            }
+            HelioPaletteAction::ExportPorkchopJson => {
+                self.export_porkchop_file(catalog, false);
+            }
             HelioPaletteAction::ExportCampaignJson => {
                 if let Some(path) = rfd::FileDialog::new()
                     .add_filter("JSON Campaign", &["json"])
@@ -3493,7 +3633,13 @@ impl HelioProbeApp {
             return;
         }
         let mut keep_open = true;
-        let enter_pressed = ctx.input(|i| i.key_pressed(egui::Key::Enter));
+        let (down_pressed, up_pressed, enter_pressed) = ctx.input(|i| {
+            (
+                i.key_pressed(egui::Key::ArrowDown),
+                i.key_pressed(egui::Key::ArrowUp),
+                i.key_pressed(egui::Key::Enter),
+            )
+        });
         let catalog = self.full_catalog();
         let entries = self.build_palette_entries(&catalog);
         let q = self.command_palette_query.trim();
@@ -3506,6 +3652,21 @@ impl HelioProbeApp {
             })
             .collect();
         scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let visible_len = scored.len().min(16);
+        if visible_len > 0 {
+            if self.command_palette_cursor >= visible_len {
+                self.command_palette_cursor = 0;
+            }
+            if down_pressed {
+                self.command_palette_cursor = (self.command_palette_cursor + 1) % visible_len;
+            }
+            if up_pressed {
+                self.command_palette_cursor =
+                    (self.command_palette_cursor + visible_len - 1) % visible_len;
+            }
+        } else {
+            self.command_palette_cursor = 0;
+        }
 
         let mut activated: Option<HelioPaletteAction> = None;
         egui::Window::new("Quick-Jump Mission & Transfer Palette (Ctrl+K)")
@@ -3527,25 +3688,33 @@ impl HelioProbeApp {
                         resp.request_focus();
                         self.command_palette_just_opened = false;
                     }
+                    if resp.changed() {
+                        self.command_palette_cursor = 0;
+                    }
                     if ui.small_button("Clear").clicked() {
                         self.command_palette_query.clear();
+                        self.command_palette_cursor = 0;
                         resp.request_focus();
                     }
                 });
+                ui.small("Use Up/Down arrows to navigate, Enter to run, Esc to close.");
                 ui.separator();
 
-                let first_match = scored.first().map(|&(_, idx)| entries[idx].action.clone());
+                let selected_match = scored
+                    .get(self.command_palette_cursor)
+                    .map(|&(_, idx)| entries[idx].action.clone());
                 egui::ScrollArea::vertical()
                     .max_height(350.0)
                     .show(ui, |ui| {
                         if scored.is_empty() {
                             ui.small("No matching bodies, L2 observatories, warps, or exports.");
                         } else {
-                            for &(_, idx) in scored.iter().take(16) {
+                            for (pos, &(_, idx)) in scored.iter().take(16).enumerate() {
                                 let entry = &entries[idx];
+                                let is_sel = pos == self.command_palette_cursor;
                                 let resp = ui
                                     .selectable_label(
-                                        false,
+                                        is_sel,
                                         format!("[{}] {}", entry.category, entry.title),
                                     )
                                     .on_hover_text(&entry.subtitle);
@@ -3562,7 +3731,7 @@ impl HelioProbeApp {
                     });
 
                 if activated.is_none() && enter_pressed {
-                    activated = first_match;
+                    activated = selected_match;
                 }
             });
 
@@ -3588,6 +3757,8 @@ enum HelioPaletteAction {
     SetTab(RightTab),
     ExportBudgetCsv,
     ExportBudgetJson,
+    ExportPorkchopCsv,
+    ExportPorkchopJson,
     ExportCampaignJson,
     QuickSave,
 }
@@ -4355,6 +4526,13 @@ mod tests {
         app.apply_palette_action(&warp_entry.action, &catalog);
         assert!((app.transit_warp - 10.0).abs() < 1e-6);
         assert!((app.ephemeris_days_per_sec - 1.0).abs() < 1e-6);
+
+        // ArrowDown / ArrowUp navigates palette cursor and Enter executes selected item
+        assert_eq!(app.command_palette_cursor, 0);
+        run_key_frame(&ctx, &mut app, Some(egui::Key::ArrowDown));
+        assert_eq!(app.command_palette_cursor, 1);
+        run_key_frame(&ctx, &mut app, Some(egui::Key::ArrowUp));
+        assert_eq!(app.command_palette_cursor, 0);
 
         // Escape dismisses palette
         run_key_frame(&ctx, &mut app, Some(egui::Key::Escape));

@@ -66,6 +66,12 @@ enum Commands {
     Porkchop {
         #[arg(default_value = "saturn")]
         target_id: String,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
     /// Compare multi-target Hohmann and Sun-Earth L2 transfer delta-v & time-of-flight mission budgets
     Budget {
@@ -113,32 +119,61 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let body = fetch_simbad_deep_sky(&identifier)?;
                 println!("{}", serde_json::to_string_pretty(&body)?);
             }
-            Commands::Porkchop { target_id } => {
+            Commands::Porkchop {
+                target_id,
+                format,
+                output,
+            } => {
                 let catalog = bootstrap_catalog();
                 let target = catalog
                     .iter()
                     .find(|b| b.id == target_id.to_lowercase())
                     .ok_or_else(|| format!("Unknown catalog target_id '{target_id}'"))?;
                 let grid = compute_porkchop_grid(target, &catalog, 9814.5, 28, 20);
-                println!(
-                    "Target: {} ({}) | Synodic Period: {:.1} d | Phase Error: {:+.1} deg",
-                    target.name, target.designation, grid.synodic_period_days, grid.phase_error_deg
-                );
-                println!(
-                    "Optimal Porkchop Basin: Departure +{:.1} d | Flight {:.1} d | Min dV {:.2} km/s",
-                    grid.best_dep_offset_days, grid.best_tof_days, grid.min_dv_km_s
-                );
-                for aid in ASSIST_CANDIDATE_IDS {
-                    if let Some(ab) = catalog.iter().find(|b| b.id == aid) {
-                        if let Some(sol) = compute_gravity_assist(ab, target, &catalog) {
-                            println!(
-                                "  Slingshot via {:7}: Assisted dV {:.2} km/s (Saved {:.2} km/s, {:.1} deg bend @ {:.0} km)",
-                                sol.assist_name,
-                                sol.assisted_dv_km_s,
-                                sol.dv_saved_km_s,
-                                sol.turn_angle_deg,
-                                sol.periapsis_alt_km
-                            );
+                let fmt_lc = format.trim().to_ascii_lowercase();
+                if fmt_lc == "json" || fmt_lc == "csv" {
+                    let rendered = if fmt_lc == "json" {
+                        grid.to_json_pretty(&target.id)?
+                    } else {
+                        grid.to_csv(&target.id)
+                    };
+                    if let Some(ref out_path) = output {
+                        if let Some(parent) = out_path.parent() {
+                            if !parent.as_os_str().is_empty() {
+                                std::fs::create_dir_all(parent)?;
+                            }
+                        }
+                        std::fs::write(out_path, &rendered)?;
+                        println!(
+                            "Wrote Porkchop grid ({}) for {} to {}",
+                            fmt_lc,
+                            target.id,
+                            out_path.display()
+                        );
+                    } else {
+                        println!("{rendered}");
+                    }
+                } else {
+                    println!(
+                        "Target: {} ({}) | Synodic Period: {:.1} d | Phase Error: {:+.1} deg",
+                        target.name, target.designation, grid.synodic_period_days, grid.phase_error_deg
+                    );
+                    println!(
+                        "Optimal Porkchop Basin: Departure +{:.1} d | Flight {:.1} d | Min dV {:.2} km/s",
+                        grid.best_dep_offset_days, grid.best_tof_days, grid.min_dv_km_s
+                    );
+                    for aid in ASSIST_CANDIDATE_IDS {
+                        if let Some(ab) = catalog.iter().find(|b| b.id == aid) {
+                            if let Some(sol) = compute_gravity_assist(ab, target, &catalog) {
+                                println!(
+                                    "  Slingshot via {:7}: Assisted dV {:.2} km/s (Saved {:.2} km/s, {:.1} deg bend @ {:.0} km)",
+                                    sol.assist_name,
+                                    sol.assisted_dv_km_s,
+                                    sol.dv_saved_km_s,
+                                    sol.turn_angle_deg,
+                                    sol.periapsis_alt_km
+                                );
+                            }
                         }
                     }
                 }
@@ -249,6 +284,32 @@ mod tests {
                 assert_eq!(targets.as_deref(), Some("sun_earth_l2,mars,jupiter"));
                 assert_eq!(format, "csv");
                 assert_eq!(output, Some(PathBuf::from("exports/budget.csv")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_porkchop_format_and_output_flags() {
+        let parsed = Cli::try_parse_from([
+            "helioprobe",
+            "porkchop",
+            "jupiter",
+            "--format",
+            "json",
+            "--output",
+            "exports/jupiter_porkchop.json",
+        ])
+        .expect("clap parses porkchop format flags");
+        match parsed.command {
+            Some(Commands::Porkchop {
+                target_id,
+                format,
+                output,
+            }) => {
+                assert_eq!(target_id, "jupiter");
+                assert_eq!(format, "json");
+                assert_eq!(output, Some(PathBuf::from("exports/jupiter_porkchop.json")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }
