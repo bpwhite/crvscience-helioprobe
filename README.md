@@ -60,6 +60,7 @@ All hotkeys except `F1` and `Esc` are guarded by `!ctx.wants_keyboard_input()` s
 | `sync-simbad <IDENTIFIER>` | `<identifier>` | Query live CDS SIMBAD TAP service and output JSON |
 | `porkchop [TARGET_ID]` | `saturn` `[--format <table\|json\|csv>] [--output <PATH>]` | Print or export 3D Lambert Porkchop contour grid, synodic optimum, and Gravity-Assist options |
 | `budget` | `[--targets <IDS>] [--format <table\|json\|csv>] [--output <PATH>]` | Compare multi-target Hohmann, Sun–Earth L2 transfer $\Delta v$, $C_3$, TOF, and Tsiolkovsky propellant mass fractions (also interactive in the `Windows` tab) |
+| `comet-ephemeris` | `[COMET_ID] [--span-days 240] [--steps 25] [--format <table\|json\|csv>] [--output <PATH>]` | Sweep perihelion-centered heliocentric distance `r(AU)`, orbital velocity, `H2O/CO2` outgassing `Q(r)`, and Type I solar-wind ion-tail aberration |
 | `slots` | — | List saved campaigns in `--db` |
 
 ---
@@ -70,8 +71,8 @@ All hotkeys except `F1` and `Esc` are guarded by `!ctx.wants_keyboard_input()` s
 | :--- | :--- |
 | `src/catalog.rs` | **46 verified celestial targets** (**230** 5-band instrument findings): Sun, 8 planets, 5 IAU dwarf planets, 10 moons, 4 asteroids, 4 eccentric comets (`2P/Encke`, `67P/C-G`, `1P/Halley`, `C/1995 O1 Hale–Bopp`), Sun–Earth L2, 5 exoplanets, and 8 deep-sky nebulae |
 | `src/physics.rs` | Safeguarded Keplerian solver, right-handed J2000 `kepler_state_ecliptic_km`, Laguerre universal-anomaly propagator (`propagate_kepler_ecliptic_km`), unified giant-planet (`e = 0.60`) capture `compute_capture_orbit`, and relativistic interstellar transfer (`Δv = 2·c·atanh(β) + v_cap`, `τ = t / γ`) |
-| `src/astrodynamics_lab.rs` | 3D universal-variable Lambert solver (`dm = ±1`), Porkchop Δv/C3 contour matrix + CSV/JSON export, Tsiolkovsky propellant & payload mass-budget analyzer across 4 propulsion buses, and 2-leg patched-conic Gravity-Assist Slingshots (`Venus`, `Mars`, `Jupiter`, `Saturn`) |
-| `src/l2_comets.rs` | Exact Sun–Earth Hill radius `r_L2 = a_E·(μ_E/(3μ_sun))^(1/3)`, CR3BP collinear quintic & linearized halo frequencies `(ω_xy, ω_z)`, 3 L2 observatories (`JWST`, `Roman`, `Comet Interceptor`), and physical ecliptic-velocity solar-wind ion-tail aberration `α = atan2(v_perp, v_sw - v_r)` |
+| `src/astrodynamics_lab.rs` | 3D universal-variable Lambert solver (`dm = ±1`), Porkchop Δv/C3 contour matrix + CSV/JSON export, Tsiolkovsky propellant & payload mass-budget analyzer across 4 propulsion buses, and 2-leg patched-conic Gravity-Assist Slingshots (`Venus`, `Mars`, `Jupiter`, `Saturn`) with Tisserand criterion `T_p` & `v_inf` flyby deflection diagnostics |
+| `src/l2_comets.rs` | Exact Sun–Earth Hill radius `r_L2 = a_E·(μ_E/(3μ_sun))^(1/3)`, CR3BP collinear quintic & linearized halo frequencies `(ω_xy, ω_z)`, 3 L2 observatories (`JWST`, `Roman`, `Comet Interceptor`), physical ecliptic-velocity solar-wind ion-tail aberration `α = atan2(v_perp, v_sw - v_r)`, and perihelion-centered `CometEphemerisSweep` CSV/JSON generator |
 | `src/probes.rs` | 4 propulsion buses (`ChemicalCentaur`, `SolarElectricIon`, `RtgNuclearElectric`, `LaserSailFusion`), 2-leg slingshot & L2 interceptor flights, proper-time tracking |
 | `src/surface_ops.rs` | Aero-Shell / Sky-Crane landers, Pu-238 GPHS Ocean Cryobots (`12` icy worlds), Galileo-class Atmospheric Entry / Kinetic Crash probes (`14` atmospheric worlds + airless targets), and Earth Sample-Return Capsules (`SRC`) |
 | `src/renderer_3d.rs` & `shaders/cosmos.wgsl` | Custom `wgpu` pipeline: camera view-space solar lighting, 56-segment 3D obliquity-tilted planetary rings with planet shadow attenuation, uniform eccentric-anomaly (`E`) orbit ribbons, polyhedral spacecraft/lander meshes |
@@ -85,7 +86,7 @@ All hotkeys except `F1` and `Esc` are guarded by `!ctx.wants_keyboard_input()` s
 
 Observed outputs from `cargo test --all-targets` and CLI runs on this codebase:
 
-- **Test Suite (`cargo test --release`)**: **32 passed, 0 failed** (`8` library unit tests in `src/lib.rs`, `2` CLI parser tests in `src/main.rs`, `22` integration tests in `tests/simulation_tests.rs`, `0` compiler warnings).
+- **Test Suite (`cargo test --release`)**: **34 passed, 0 failed** (`9` library unit tests in `src/lib.rs`, `3` CLI parser tests in `src/main.rs`, `22` integration tests in `tests/simulation_tests.rs`, `0` compiler warnings).
 - **Lambert Round-Trip & Hyperbolic Propagation**: 3D Lambert transfer to inclined `1 Ceres` (`dt = 260 d`) round-trips within `< 5.0 km`; full `20 x 20` Porkchop grid across 9 diverse bodies produces `0` NaNs with `< 10.0 km` position / `< 1e-2 km/s` velocity error; hyperbolic `40 d` and `1200 d` propagations agree with 8,000–12,000-step RK4 within `< 1.0 km`.
 - **Halley Ion-Tail Aberration**: `compute_comet_tail_state` for `1P/Halley` (`e = 0.9672`) agrees with `atan2(v_perp, v_sw - v_r)` within `< 1e-6 deg` (target threshold `< 1.0 deg`) across perihelion, inbound, outbound, and outer anomalies.
 - **Launcher vs. Porkchop Capture Reconciliation (`porkchop saturn` / `porkchop jupiter`)**:

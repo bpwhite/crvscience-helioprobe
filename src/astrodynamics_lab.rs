@@ -620,6 +620,9 @@ pub struct GravityAssistSolution {
     pub turn_angle_deg: f64,
     pub periapsis_alt_km: f64,
     pub total_flight_days: f64,
+    pub v_inf_flyby_km_s: f64,
+    pub max_turn_angle_deg: f64,
+    pub tisserand_parameter: f64,
 }
 
 pub const ASSIST_CANDIDATE_IDS: [&str; 4] = ["venus", "mars", "jupiter", "saturn"];
@@ -700,7 +703,7 @@ pub fn compute_gravity_assist(
     let a2_min = 0.5 * (r_a + r_t);
     let v_req_a = (GM_SUN_KM3_S2 * (2.0 / r_a - 1.0 / a2_min)).sqrt();
 
-    let mut best_sol: Option<(f64, f64, f64)> = None; // (assisted_phys_dv, turn_deg, flight_days)
+    let mut best_sol: Option<(f64, f64, f64, f64, f64, f64)> = None; // (assisted_phys_dv, turn_deg, flight_days, v_inf_in, delta_max_deg, tisserand)
 
     for step in 0..=32 {
         let alpha = (step as f64) * 0.015;
@@ -801,13 +804,27 @@ pub fn compute_gravity_assist(
             let t_leg2_days = PI * (a2_pos.powi(3) / GM_SUN_KM3_S2).sqrt() / 86_400.0;
             let total_days = t_leg1_days + t_leg2_days;
 
-            if best_sol.map_or(true, |(best_dv, _, _)| assisted_phys_dv < best_dv) {
-                best_sol = Some((assisted_phys_dv, turn_deg, total_days));
+            if best_sol.map_or(true, |(best_dv, _, _, _, _, _)| assisted_phys_dv < best_dv) {
+                // Tisserand invariant relative to assist body for the post-flyby transfer leg:
+                // T_p = a_assist / a_2 + 2 * sqrt((a_2 / a_assist) * (1 - e_2^2)) * cos(i_rel)
+                let p2 = (h2 * h2) / GM_SUN_KM3_S2;
+                let ratio_a = (r_a / a2_pos).clamp(0.05, 20.0);
+                let cos_i_rel = rem_inc.cos();
+                let tisserand = ratio_a + 2.0 * (p2 / r_a).max(0.0).sqrt() * cos_i_rel;
+                best_sol = Some((
+                    assisted_phys_dv,
+                    turn_deg,
+                    total_days,
+                    v_inf_in,
+                    delta_max_rad.to_degrees(),
+                    tisserand,
+                ));
             }
         }
     }
 
-    let (assisted_phys_dv, turn_deg, flight_days) = best_sol?;
+    let (assisted_phys_dv, turn_deg, flight_days, v_inf_flyby, max_turn_deg, tisserand) =
+        best_sol?;
     let dv_saved = direct_phys_dv - assisted_phys_dv;
     if dv_saved <= 0.25 {
         return None;
@@ -822,6 +839,9 @@ pub fn compute_gravity_assist(
         turn_angle_deg: turn_deg,
         periapsis_alt_km: peri_alt,
         total_flight_days: flight_days,
+        v_inf_flyby_km_s: v_inf_flyby,
+        max_turn_angle_deg: max_turn_deg,
+        tisserand_parameter: tisserand,
     })
 }
 

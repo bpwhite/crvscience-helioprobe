@@ -26,6 +26,7 @@ use helioprobe::catalog::bootstrap_catalog;
 use helioprobe::gamification::SaveDatabase;
 use helioprobe::gui::HelioProbeApp;
 use helioprobe::icon::helioprobe_window_icon;
+use helioprobe::l2_comets::compute_comet_ephemeris_sweep;
 use helioprobe::public_data::{
     fetch_jpl_sbdb_small_body, fetch_nasa_exoplanet, fetch_simbad_deep_sky,
 };
@@ -78,6 +79,23 @@ enum Commands {
         /// Comma-separated catalog target IDs (defaults to Sun-Earth L2 + major planets/moons)
         #[arg(long)]
         targets: Option<String>,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Sweep perihelion-centered Keplerian ephemeris, H2O/CO2 gas outgassing Q(r), and solar-wind ion-tail aberration for a catalog comet
+    CometEphemeris {
+        #[arg(default_value = "halley_1p")]
+        comet_id: String,
+        /// Total sweep span centered on perihelion (days)
+        #[arg(long, default_value_t = 240.0)]
+        span_days: f64,
+        /// Number of ephemeris steps
+        #[arg(long, default_value_t = 25)]
+        steps: usize,
         /// Output format (`table`, `json`, or `csv`)
         #[arg(long, default_value = "table")]
         format: String,
@@ -166,12 +184,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         if let Some(ab) = catalog.iter().find(|b| b.id == aid) {
                             if let Some(sol) = compute_gravity_assist(ab, target, &catalog) {
                                 println!(
-                                    "  Slingshot via {:7}: Assisted dV {:.2} km/s (Saved {:.2} km/s, {:.1} deg bend @ {:.0} km)",
+                                    "  Slingshot via {:7}: Assisted dV {:.2} km/s (Saved {:.2} km/s, {:.1}/{:.1} deg bend @ {:.0} km, v_inf {:.2} km/s, T_p {:.3})",
                                     sol.assist_name,
                                     sol.assisted_dv_km_s,
                                     sol.dv_saved_km_s,
                                     sol.turn_angle_deg,
-                                    sol.periapsis_alt_km
+                                    sol.max_turn_angle_deg,
+                                    sol.periapsis_alt_km,
+                                    sol.v_inf_flyby_km_s,
+                                    sol.tisserand_parameter
                                 );
                             }
                         }
@@ -211,6 +232,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         "Wrote HelioProbe mission budget ({}) to {}",
                         format,
                         out_path.display()
+                    );
+                } else {
+                    println!("{rendered}");
+                }
+            }
+            Commands::CometEphemeris {
+                comet_id,
+                span_days,
+                steps,
+                format,
+                output,
+            } => {
+                let catalog = bootstrap_catalog();
+                let key = comet_id.trim().to_ascii_lowercase();
+                let comet = catalog
+                    .iter()
+                    .find(|b| b.id == key)
+                    .ok_or_else(|| format!("Unknown catalog comet_id '{comet_id}'"))?;
+                let sweep = compute_comet_ephemeris_sweep(comet, 9814.5, 0.0, span_days, steps);
+                let rendered = match format.trim().to_ascii_lowercase().as_str() {
+                    "json" => sweep.to_json_pretty()?,
+                    "csv" => sweep.to_csv(),
+                    _ => sweep.format_table(),
+                };
+                if let Some(ref out_path) = output {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(out_path, &rendered)?;
+                    println!(
+                        "Wrote Comet Ephemeris ({}) for {} to {}",
+                        format, comet.id, out_path.display()
                     );
                 } else {
                     println!("{rendered}");
@@ -310,6 +365,40 @@ mod tests {
                 assert_eq!(target_id, "jupiter");
                 assert_eq!(format, "json");
                 assert_eq!(output, Some(PathBuf::from("exports/jupiter_porkchop.json")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_comet_ephemeris_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "helioprobe",
+            "comet-ephemeris",
+            "halley_1p",
+            "--span-days",
+            "180",
+            "--steps",
+            "19",
+            "--format",
+            "csv",
+            "--output",
+            "exports/halley.csv",
+        ])
+        .expect("clap parses comet-ephemeris");
+        match parsed.command {
+            Some(Commands::CometEphemeris {
+                comet_id,
+                span_days,
+                steps,
+                format,
+                output,
+            }) => {
+                assert_eq!(comet_id, "halley_1p");
+                assert!((span_days - 180.0).abs() < 1e-6);
+                assert_eq!(steps, 19);
+                assert_eq!(format, "csv");
+                assert_eq!(output, Some(PathBuf::from("exports/halley.csv")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }

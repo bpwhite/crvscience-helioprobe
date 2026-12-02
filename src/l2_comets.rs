@@ -297,3 +297,213 @@ pub fn sample_dust_tail_point(
         .add(normal.scale(fan_offset * tail.dust_tail_len_scene * 0.06 * t));
     comet_scene.add(radial_push).add(orbital_lag).add(fan_spread)
 }
+
+/// Single time sample along a cometary perihelion-centered sublimation & solar-wind ion-tail ephemeris sweep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CometEphemerisSample {
+    pub dt_from_perihelion_days: f64,
+    pub days_since_j2000: f64,
+    pub r_helio_au: f64,
+    pub orbital_speed_km_s: f64,
+    pub v_radial_km_s: f64,
+    pub v_perp_km_s: f64,
+    pub ion_aberration_deg: f64,
+    pub activity: f64,
+    pub gas_production_q_s: f64,
+    pub ion_tail_len_scene: f64,
+    pub dust_tail_len_scene: f64,
+}
+
+/// Perihelion-centered Keplerian ephemeris, sublimation gas production `Q(r)`, and Type I ion-tail aberration sweep.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CometEphemerisSweep {
+    pub comet_id: String,
+    pub comet_name: String,
+    pub designation: String,
+    pub semi_major_axis_au: f64,
+    pub eccentricity: f64,
+    pub perihelion_au: f64,
+    pub aphelion_au: f64,
+    pub orbital_period_days: f64,
+    pub perihelion_epoch_j2000_days: f64,
+    pub peak_speed_km_s: f64,
+    pub peak_gas_production_q_s: f64,
+    pub peak_ion_aberration_deg: f64,
+    pub samples: Vec<CometEphemerisSample>,
+}
+
+/// Computes a perihelion-centered sublimation & solar-wind ion-tail aberration sweep across
+/// `[-span_days * 0.5, +span_days * 0.5]` in `steps` uniformly spaced epochs (`steps >= 3`).
+pub fn compute_comet_ephemeris_sweep(
+    comet: &CelestialBody,
+    base_days_since_j2000: f64,
+    perihelion_offset_deg: f64,
+    span_days: f64,
+    steps: usize,
+) -> CometEphemerisSweep {
+    let a = comet.semi_major_axis_au.max(0.05);
+    let e = comet.eccentricity.clamp(0.0, 0.999_995);
+    let period_days = if comet.orbital_period_days > 1e-6 {
+        comet.orbital_period_days
+    } else {
+        365.25 * a.powf(1.5)
+    };
+    let m_now_deg = (comet.mean_anomaly_j2000_deg
+        + perihelion_offset_deg
+        + 360.0 * (base_days_since_j2000 / period_days))
+        .rem_euclid(360.0);
+    let signed_m_deg = if m_now_deg > 180.0 {
+        m_now_deg - 360.0
+    } else {
+        m_now_deg
+    };
+    let peri_epoch = base_days_since_j2000 - (signed_m_deg / 360.0) * period_days;
+
+    let half_span = (span_days.max(10.0) * 0.5).min(period_days * 0.5);
+    let n_steps = steps.clamp(3, 241);
+    let mut samples = Vec::with_capacity(n_steps);
+    let mut peak_speed = 0.0_f64;
+    let mut peak_q = 0.0_f64;
+    let mut peak_aberr = 0.0_f64;
+
+    for i in 0..n_steps {
+        let frac = if n_steps == 1 {
+            0.5
+        } else {
+            (i as f64) / ((n_steps - 1) as f64)
+        };
+        let dt = -half_span + 2.0 * half_span * frac;
+        let epoch = peri_epoch + dt;
+        let tail = compute_comet_tail_state(comet, epoch, perihelion_offset_deg);
+        peak_speed = peak_speed.max(tail.orbital_speed_km_s);
+        peak_q = peak_q.max(tail.gas_production_q_s);
+        peak_aberr = peak_aberr.max(tail.ion_aberration_deg);
+        samples.push(CometEphemerisSample {
+            dt_from_perihelion_days: dt,
+            days_since_j2000: epoch,
+            r_helio_au: tail.r_helio_au,
+            orbital_speed_km_s: tail.orbital_speed_km_s,
+            v_radial_km_s: tail.v_radial_km_s,
+            v_perp_km_s: tail.v_perp_km_s,
+            ion_aberration_deg: tail.ion_aberration_deg,
+            activity: tail.activity,
+            gas_production_q_s: tail.gas_production_q_s,
+            ion_tail_len_scene: tail.ion_tail_len_scene,
+            dust_tail_len_scene: tail.dust_tail_len_scene,
+        });
+    }
+
+    CometEphemerisSweep {
+        comet_id: comet.id.clone(),
+        comet_name: comet.name.clone(),
+        designation: comet.designation.clone(),
+        semi_major_axis_au: a,
+        eccentricity: e,
+        perihelion_au: a * (1.0 - e),
+        aphelion_au: a * (1.0 + e),
+        orbital_period_days: period_days,
+        perihelion_epoch_j2000_days: peri_epoch,
+        peak_speed_km_s: peak_speed,
+        peak_gas_production_q_s: peak_q,
+        peak_ion_aberration_deg: peak_aberr,
+        samples,
+    }
+}
+
+impl CometEphemerisSweep {
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "comet_id,dt_from_perihelion_days,days_since_j2000,r_helio_au,orbital_speed_km_s,v_radial_km_s,v_perp_km_s,ion_aberration_deg,activity,gas_production_q_s,ion_tail_len_scene,dust_tail_len_scene\n",
+        );
+        for s in &self.samples {
+            out.push_str(&format!(
+                "{},{:.2},{:.2},{:.5},{:.4},{:.4},{:.4},{:.4},{:.4},{:.4e},{:.4},{:.4}\n",
+                self.comet_id,
+                s.dt_from_perihelion_days,
+                s.days_since_j2000,
+                s.r_helio_au,
+                s.orbital_speed_km_s,
+                s.v_radial_km_s,
+                s.v_perp_km_s,
+                s.ion_aberration_deg,
+                s.activity,
+                s.gas_production_q_s,
+                s.ion_tail_len_scene,
+                s.dust_tail_len_scene
+            ));
+        }
+        out
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "=== HelioProbe Comet Ephemeris: {} ({}) | q={:.3} AU, Q={:.2} AU, e={:.4}, P={:.1} d ===\n",
+            self.comet_name,
+            self.designation,
+            self.perihelion_au,
+            self.aphelion_au,
+            self.eccentricity,
+            self.orbital_period_days
+        );
+        out.push_str(&format!(
+            "Peak Perihelion Speed: {:.2} km/s | Peak Q: {:.2e} mol/s | Peak Ion Aberration: {:.2} deg\n",
+            self.peak_speed_km_s, self.peak_gas_production_q_s, self.peak_ion_aberration_deg
+        ));
+        out.push_str(&format!(
+            "{:>10} {:>9} {:>9} {:>9} {:>9} {:>10} {:>12}\n",
+            "dt(d)", "r(AU)", "v(km/s)", "v_r", "v_perp", "Aberr(°)", "Q(mol/s)"
+        ));
+        for s in &self.samples {
+            out.push_str(&format!(
+                "{:>+10.1} {:>9.4} {:>9.2} {:>+9.2} {:>9.2} {:>10.2} {:>12.2e}\n",
+                s.dt_from_perihelion_days,
+                s.r_helio_au,
+                s.orbital_speed_km_s,
+                s.v_radial_km_s,
+                s.v_perp_km_s,
+                s.ion_aberration_deg,
+                s.gas_production_q_s
+            ));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::bootstrap_catalog;
+
+    #[test]
+    fn comet_ephemeris_sweep_peaks_at_perihelion_and_exports_csv_json() {
+        let catalog = bootstrap_catalog();
+        let halley = catalog
+            .iter()
+            .find(|b| b.id == "halley_1p")
+            .expect("1P/Halley in catalog");
+        let sweep = compute_comet_ephemeris_sweep(halley, 9814.5, 0.0, 240.0, 25);
+        assert_eq!(sweep.samples.len(), 25);
+        let mid = &sweep.samples[12];
+        assert!(mid.dt_from_perihelion_days.abs() < 1e-6);
+        assert!(
+            (mid.r_helio_au - sweep.perihelion_au).abs() < 0.01,
+            "expected r≈q ({}) at dt=0, got {}",
+            sweep.perihelion_au,
+            mid.r_helio_au
+        );
+        assert!(mid.orbital_speed_km_s >= sweep.samples[0].orbital_speed_km_s);
+        assert!(mid.gas_production_q_s >= sweep.samples[0].gas_production_q_s);
+
+        let csv = sweep.to_csv();
+        assert_eq!(csv.lines().count(), 26);
+        assert!(csv.contains("ion_aberration_deg"));
+        let json = sweep.to_json_pretty().expect("sweep JSON");
+        let parsed: CometEphemerisSweep = serde_json::from_str(&json).expect("parse sweep JSON");
+        assert_eq!(parsed.comet_id, "halley_1p");
+        assert_eq!(parsed.samples.len(), 25);
+    }
+}

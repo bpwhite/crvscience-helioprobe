@@ -26,7 +26,8 @@ use crate::astrodynamics_lab::{
 use crate::catalog::{bootstrap_catalog, BodyCategory, CelestialBody, ScanBand};
 use crate::gamification::{AchievementDef, CampaignState, SaveDatabase, ACHIEVEMENTS};
 use crate::l2_comets::{
-    compute_comet_tail_state, compute_sun_earth_l2_dynamics, L2_OBSERVATORIES,
+    compute_comet_ephemeris_sweep, compute_comet_tail_state, compute_sun_earth_l2_dynamics,
+    L2_OBSERVATORIES,
 };
 use crate::physics::{
     body_scene_position_with_offsets, compute_transfer_from_earth, probe_orbit_radius_scene,
@@ -1773,6 +1774,7 @@ impl HelioProbeApp {
                             ui.separator();
                             ui.heading("Eccentric Comets & Solar-Wind Ion/Dust Tails");
                             let interceptor_ready = self.state.deployed_l2_observatories.contains("interceptor_l2");
+                            let mut export_comet_req: Option<(CelestialBody, bool)> = None;
                             for comet in catalog.iter().filter(|b| b.category == BodyCategory::Comet) {
                                 let off = self.state.comet_perihelion_offsets.get(&comet.id).copied().unwrap_or(0.0);
                                 let tail = compute_comet_tail_state(comet, self.state.days_since_j2000, off);
@@ -1801,6 +1803,12 @@ impl HelioProbeApp {
                                                 self.desired_cam_distance = 4.2;
                                                 self.set_toast(format!("Warped {} to perihelion pass ({q:.3} AU)!", comet.name));
                                             }
+                                        }
+                                        if ui.small_button("Ephemeris CSV...").clicked() {
+                                            export_comet_req = Some((comet.clone(), true));
+                                        }
+                                        if ui.small_button("Ephemeris JSON...").clicked() {
+                                            export_comet_req = Some((comet.clone(), false));
                                         }
                                         if ui
                                             .add_enabled(
@@ -1837,6 +1845,9 @@ impl HelioProbeApp {
                                         }
                                     });
                                 });
+                            }
+                            if let Some((comet, as_csv)) = export_comet_req {
+                                self.export_comet_ephemeris_file(&comet, as_csv);
                             }
                         });
                     }
@@ -2264,10 +2275,13 @@ impl HelioProbeApp {
                                                 }
                                             });
                                             ui.label(format!(
-                                                "Assisted dV: {:.2} km/s | Deflection: {:.1}° @ {:.0} km",
+                                                "Assisted dV: {:.2} km/s | Turn: {:.1}°/{:.1}° @ {:.0} km | v_inf: {:.2} km/s | T_p: {:.3}",
                                                 sol.assisted_dv_km_s,
                                                 sol.turn_angle_deg,
-                                                sol.periapsis_alt_km
+                                                sol.max_turn_angle_deg,
+                                                sol.periapsis_alt_km,
+                                                sol.v_inf_flyby_km_s,
+                                                sol.tisserand_parameter
                                             ));
                                         });
                                     }
@@ -3426,6 +3440,45 @@ impl HelioProbeApp {
         }
     }
 
+    fn export_comet_ephemeris_file(&mut self, comet: &CelestialBody, as_csv: bool) {
+        let off = self
+            .state
+            .comet_perihelion_offsets
+            .get(&comet.id)
+            .copied()
+            .unwrap_or(0.0);
+        let sweep = compute_comet_ephemeris_sweep(
+            comet,
+            self.state.days_since_j2000,
+            off,
+            240.0,
+            25,
+        );
+        let ext = if as_csv { "csv" } else { "json" };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Comet Sublimation & Ion-Tail Ephemeris")
+            .add_filter(if as_csv { "CSV Ephemeris" } else { "JSON Ephemeris" }, &[ext])
+            .set_file_name(format!("helioprobe_comet_{}.{ext}", comet.id))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(sweep.to_csv())
+            } else {
+                sweep.to_json_pretty()
+            };
+            match content.and_then(|body| std::fs::write(&path, body).map_err(serde_json::Error::io))
+            {
+                Ok(()) => self.set_toast(format!(
+                    "Exported {} ephemeris {} -> {}",
+                    comet.name,
+                    ext.to_ascii_uppercase(),
+                    path.display()
+                )),
+                Err(e) => self.set_toast(format!("Comet ephemeris export failed: {e}")),
+            }
+        }
+    }
+
     fn build_palette_entries(&self, catalog: &[CelestialBody]) -> Vec<HelioPaletteEntry> {
         let mut entries = vec![
             HelioPaletteEntry {
@@ -3530,6 +3583,18 @@ impl HelioProbeApp {
             },
             HelioPaletteEntry {
                 category: "Export",
+                title: "Export 1P/Halley Comet Ephemeris Sweep CSV...".into(),
+                subtitle: "Save perihelion-centered r(AU), Q(mol/s), and Type I ion-tail aberration CSV".into(),
+                action: HelioPaletteAction::ExportCometEphemerisCsv("halley_1p".into()),
+            },
+            HelioPaletteEntry {
+                category: "Export",
+                title: "Export 1P/Halley Comet Ephemeris Sweep JSON...".into(),
+                subtitle: "Save perihelion-centered sublimation & ion-tail ephemeris JSON".into(),
+                action: HelioPaletteAction::ExportCometEphemerisJson("halley_1p".into()),
+            },
+            HelioPaletteEntry {
+                category: "Export",
                 title: "Export Campaign Save JSON...".into(),
                 subtitle: "Write portable JSON campaign state to disk".into(),
                 action: HelioPaletteAction::ExportCampaignJson,
@@ -3608,6 +3673,16 @@ impl HelioProbeApp {
             }
             HelioPaletteAction::ExportPorkchopJson => {
                 self.export_porkchop_file(catalog, false);
+            }
+            HelioPaletteAction::ExportCometEphemerisCsv(cid) => {
+                if let Some(comet) = catalog.iter().find(|b| b.id == *cid) {
+                    self.export_comet_ephemeris_file(comet, true);
+                }
+            }
+            HelioPaletteAction::ExportCometEphemerisJson(cid) => {
+                if let Some(comet) = catalog.iter().find(|b| b.id == *cid) {
+                    self.export_comet_ephemeris_file(comet, false);
+                }
             }
             HelioPaletteAction::ExportCampaignJson => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -3759,6 +3834,8 @@ enum HelioPaletteAction {
     ExportBudgetJson,
     ExportPorkchopCsv,
     ExportPorkchopJson,
+    ExportCometEphemerisCsv(String),
+    ExportCometEphemerisJson(String),
     ExportCampaignJson,
     QuickSave,
 }
