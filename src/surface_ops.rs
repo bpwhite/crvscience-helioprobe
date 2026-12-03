@@ -491,3 +491,290 @@ impl SampleReturnCapsule {
             .add(earth_pos.scale(s * s))
     }
 }
+
+/// Analytical Allen-Eggers ballistic atmospheric entry & Sutton-Graves stagnation aerothermal profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntryAerothermalProfile {
+    pub body_id: String,
+    pub body_name: String,
+    pub atmosphere_composition: String,
+    pub surface_density_kg_m3: f64,
+    pub scale_height_km: f64,
+    /// Sutton-Graves convective heating coefficient `k` (`W / (m^2 * (kg/m^3)^0.5 * (m/s)^3 * m^-0.5)`).
+    pub sutton_graves_k: f64,
+    pub entry_velocity_km_s: f64,
+    pub flight_path_angle_deg: f64,
+    pub ballistic_coeff_kg_m2: f64,
+    pub nose_radius_m: f64,
+    /// Peak aerodynamic deceleration in Earth `g` (`g_0 = 9.80665 m/s^2`).
+    pub peak_decel_g: f64,
+    /// Altitude of peak deceleration above the 1-bar / surface reference datum (km).
+    pub peak_decel_altitude_km: f64,
+    /// Peak dynamic pressure `q_bar_max` at peak deceleration (kPa).
+    pub peak_dynamic_pressure_kpa: f64,
+    /// Sutton-Graves stagnation-point peak convective heat flux (`W/cm^2`).
+    pub peak_convective_flux_w_cm2: f64,
+    /// Integrated Allen-Eggers stagnation convective heat load (`kJ/cm^2`).
+    pub integrated_heat_load_kj_cm2: f64,
+    /// Empirical TPS (Thermal Protection System) mass fraction estimate (%).
+    pub tps_mass_fraction_pct: f64,
+    pub corridor_regime: String,
+}
+
+/// Multi-world atmospheric entry aerothermal corridor comparison audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntryAerothermalAudit {
+    pub flight_path_angle_deg: f64,
+    pub ballistic_coeff_kg_m2: f64,
+    pub nose_radius_m: f64,
+    pub profiles: Vec<EntryAerothermalProfile>,
+}
+
+impl EntryAerothermalAudit {
+    pub fn to_csv(&self) -> String {
+        let mut csv = String::from(
+            "body_id,body_name,composition,rho0_kg_m3,scale_height_km,entry_vel_kms,gamma_deg,beta_kg_m2,nose_radius_m,peak_decel_g,peak_decel_alt_km,peak_q_kpa,peak_qconv_w_cm2,heat_load_kj_cm2,tps_mass_pct,corridor_regime\n",
+        );
+        for p in &self.profiles {
+            let esc_name = p.body_name.replace('"', "\"\"");
+            let esc_comp = p.atmosphere_composition.replace('"', "\"\"");
+            let esc_reg = p.corridor_regime.replace('"', "\"\"");
+            csv.push_str(&format!(
+                "{},\"{}\",\"{}\",{:.5},{:.2},{:.3},{:.2},{:.1},{:.3},{:.2},{:.2},{:.2},{:.2},{:.3},{:.2},\"{}\"\n",
+                p.body_id,
+                esc_name,
+                esc_comp,
+                p.surface_density_kg_m3,
+                p.scale_height_km,
+                p.entry_velocity_km_s,
+                p.flight_path_angle_deg,
+                p.ballistic_coeff_kg_m2,
+                p.nose_radius_m,
+                p.peak_decel_g,
+                p.peak_decel_altitude_km,
+                p.peak_dynamic_pressure_kpa,
+                p.peak_convective_flux_w_cm2,
+                p.integrated_heat_load_kj_cm2,
+                p.tps_mass_fraction_pct,
+                esc_reg
+            ));
+        }
+        csv
+    }
+
+    pub fn to_json_pretty(&self) -> Result<String, serde_json::Error> {
+        serde_json::to_string_pretty(self)
+    }
+}
+
+/// Reference atmospheric parameters `(composition, rho0_kg_m3, scale_height_km, sutton_graves_k)`
+/// grounded in NASA NSSDCA Planetary Fact Sheets & Sutton-Graves (1971) NASA TR R-376.
+fn reference_atmosphere_params(body: &CelestialBody) -> Option<(&'static str, f64, f64, f64)> {
+    match body.id.as_str() {
+        "venus" => Some(("CO2 96.5% / N2 3.5%", 65.0, 15.9, 1.896e-4)),
+        "earth" => Some(("N2 78% / O2 21%", 1.217, 8.5, 1.7415e-4)),
+        "mars" => Some(("CO2 95.3% / N2 2.7%", 0.020, 11.1, 1.896e-4)),
+        "jupiter" => Some(("H2 89.8% / He 10.2%", 0.16, 27.0, 1.356e-4)),
+        "saturn" => Some(("H2 96.3% / He 3.25%", 0.19, 59.5, 1.356e-4)),
+        "uranus" => Some(("H2 82.5% / He 15.2% / CH4 2.3%", 0.42, 27.7, 1.356e-4)),
+        "neptune" => Some(("H2 80% / He 19% / CH4 1.5%", 0.45, 19.7, 1.356e-4)),
+        "titan" => Some(("N2 94.2% / CH4 5.6%", 5.30, 21.0, 1.7415e-4)),
+        "triton" => Some(("N2 99.9% / CH4 trace", 0.00012, 16.0, 1.7415e-4)),
+        "proxima_b" => Some(("N2/CO2 terrestrial envelope", 1.40, 8.0, 1.82e-4)),
+        "trappist_1e" => Some(("N2/O2/CO2 terrestrial envelope", 1.15, 9.2, 1.78e-4)),
+        "cancri_55e" => Some(("Super-heated SiO/CO/CO2 vapor", 8.50, 14.5, 1.896e-4)),
+        "k2_18b" => Some(("H2/He Hycean envelope + H2O/CH4", 0.35, 32.0, 1.356e-4)),
+        "kepler_186f" => Some(("CO2/N2 super-Earth envelope", 2.10, 8.8, 1.86e-4)),
+        _ if body.radius_km >= 18_000.0 => Some(("H2/He giant envelope", 0.25, 30.0, 1.356e-4)),
+        _ => None,
+    }
+}
+
+/// Compute Allen-Eggers ballistic entry deceleration and Sutton-Graves stagnation-point convective
+/// heating for any atmospheric catalog target.
+pub fn compute_entry_aerothermal_profile(
+    body: &CelestialBody,
+    entry_vel_km_s_override: Option<f64>,
+    flight_path_angle_deg: f64,
+    ballistic_coeff_kg_m2: f64,
+    nose_radius_m: f64,
+) -> Option<EntryAerothermalProfile> {
+    let (comp, rho0, scale_h_km, k_sg) = reference_atmosphere_params(body)?;
+    let gamma_deg = flight_path_angle_deg.clamp(-85.0, -1.5);
+    let sin_gamma = gamma_deg.abs().to_radians().sin().max(1e-3);
+    let beta = ballistic_coeff_kg_m2.clamp(10.0, 5_000.0);
+    let r_n = nose_radius_m.clamp(0.05, 10.0);
+    let h_m = (scale_h_km * 1_000.0).max(500.0);
+
+    // Default interplanetary atmospheric interface velocity ~ 0.88 * v_escape (direct hyperbolic/elliptic entry)
+    let v_entry_km_s = entry_vel_km_s_override
+        .unwrap_or_else(|| (body.escape_velocity_km_s * 0.88).max(1.2))
+        .clamp(0.5, 80.0);
+    let v_e = v_entry_km_s * 1_000.0;
+
+    // Allen-Eggers (1958) peak deceleration: a_max = v_e^2 * sin(|gamma|) / (2 * e * H)
+    const G0: f64 = 9.80665;
+    let e_const = std::f64::consts::E;
+    let peak_decel_m_s2 = (v_e * v_e * sin_gamma) / (2.0 * e_const * h_m);
+    let peak_decel_g = peak_decel_m_s2 / G0;
+
+    // Density at peak deceleration: rho_gmax = beta * sin(|gamma|) / H
+    let rho_gmax = (beta * sin_gamma) / h_m;
+    let peak_decel_altitude_km = if rho0 > rho_gmax {
+        scale_h_km * (rho0 / rho_gmax).ln()
+    } else {
+        0.0
+    };
+
+    // Velocity at peak deceleration: v_gmax = v_e * exp(-0.5)
+    let v_gmax = v_e * (-0.5_f64).exp();
+    let peak_dynamic_pressure_kpa = 0.5 * rho_gmax * v_gmax * v_gmax / 1_000.0;
+
+    // Sutton-Graves peak convective heat flux occurs at v_qmax = v_e * exp(-1/6), rho_qmax = beta*sin(|gamma|)/(3*H)
+    let rho_qmax = (beta * sin_gamma) / (3.0 * h_m);
+    let v_qmax = v_e * (-1.0_f64 / 6.0).exp();
+    let q_conv_w_m2 = k_sg * (rho_qmax / r_n).sqrt() * v_qmax.powi(3);
+    let peak_convective_flux_w_cm2 = q_conv_w_m2 / 10_000.0;
+
+    // Integrated Allen-Eggers stagnation convective heat load:
+    // Q_total = k_SG * sqrt(pi * H * beta / (r_n * sin|gamma|)) * v_e^2 * 0.5 (approx)
+    let q_load_j_m2 =
+        0.5 * k_sg * (std::f64::consts::PI * h_m * beta / (r_n * sin_gamma)).sqrt() * v_e * v_e;
+    let integrated_heat_load_kj_cm2 = q_load_j_m2 / 1.0e7;
+
+    // Empirical TPS mass fraction correlation (Laub & Venkatapathy 2003): f_TPS ~ 0.091 * (Q [J/cm^2])^0.5157
+    let q_j_cm2 = (integrated_heat_load_kj_cm2 * 1_000.0).max(1.0);
+    let tps_mass_fraction_pct = (0.091 * q_j_cm2.powf(0.5157)).clamp(2.5, 58.0);
+
+    let corridor_regime = if peak_convective_flux_w_cm2 >= 5_000.0 || peak_decel_g >= 150.0 {
+        "Galileo-Class Extreme Ablative (Carbon-Phenolic)"
+    } else if peak_convective_flux_w_cm2 >= 400.0 || peak_decel_g >= 40.0 {
+        "High-Heat / High-G Ablative (PICA / Avcoat)"
+    } else if peak_convective_flux_w_cm2 >= 30.0 || peak_decel_g >= 10.0 {
+        "Nominal Planetary Entry Corridor"
+    } else {
+        "Benign / Low-Density Aerocapture Corridor"
+    }
+    .to_string();
+
+    Some(EntryAerothermalProfile {
+        body_id: body.id.clone(),
+        body_name: body.name.clone(),
+        atmosphere_composition: comp.to_string(),
+        surface_density_kg_m3: rho0,
+        scale_height_km: scale_h_km,
+        sutton_graves_k: k_sg,
+        entry_velocity_km_s: v_entry_km_s,
+        flight_path_angle_deg: gamma_deg,
+        ballistic_coeff_kg_m2: beta,
+        nose_radius_m: r_n,
+        peak_decel_g,
+        peak_decel_altitude_km,
+        peak_dynamic_pressure_kpa,
+        peak_convective_flux_w_cm2,
+        integrated_heat_load_kj_cm2,
+        tps_mass_fraction_pct,
+        corridor_regime,
+    })
+}
+
+/// Compute atmospheric entry aerothermal profiles for one target (when `target_filter` is `Some`)
+/// or across all substantial-atmosphere worlds in the catalog.
+pub fn compute_atmospheric_entry_audit(
+    catalog: &[CelestialBody],
+    target_filter: Option<&str>,
+    flight_path_angle_deg: f64,
+    ballistic_coeff_kg_m2: f64,
+    nose_radius_m: f64,
+) -> EntryAerothermalAudit {
+    let filter_lc = target_filter.map(|s| s.trim().to_ascii_lowercase());
+    let mut profiles = Vec::new();
+    for body in catalog {
+        if let Some(ref f) = filter_lc {
+            if body.id.to_ascii_lowercase() != *f {
+                continue;
+            }
+        }
+        if matches!(
+            body.category,
+            BodyCategory::Star | BodyCategory::Nebula | BodyCategory::LagrangePoint
+        ) {
+            continue;
+        }
+        if has_substantial_atmosphere(body) {
+            if let Some(prof) = compute_entry_aerothermal_profile(
+                body,
+                None,
+                flight_path_angle_deg,
+                ballistic_coeff_kg_m2,
+                nose_radius_m,
+            ) {
+                profiles.push(prof);
+            }
+        }
+    }
+    EntryAerothermalAudit {
+        flight_path_angle_deg: flight_path_angle_deg.clamp(-85.0, -1.5),
+        ballistic_coeff_kg_m2: ballistic_coeff_kg_m2.clamp(10.0, 5_000.0),
+        nose_radius_m: nose_radius_m.clamp(0.05, 10.0),
+        profiles,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::bootstrap_catalog;
+
+    #[test]
+    fn atmospheric_entry_aerothermal_audit_matches_physical_scaling() {
+        let catalog = bootstrap_catalog();
+        let audit = compute_atmospheric_entry_audit(&catalog, None, -12.0, 120.0, 0.75);
+        assert_eq!(audit.profiles.len(), ATMOSPHERE_WORLDS.len());
+
+        let mars = audit
+            .profiles
+            .iter()
+            .find(|p| p.body_id == "mars")
+            .expect("mars profile");
+        let venus = audit
+            .profiles
+            .iter()
+            .find(|p| p.body_id == "venus")
+            .expect("venus profile");
+        let jupiter = audit
+            .profiles
+            .iter()
+            .find(|p| p.body_id == "jupiter")
+            .expect("jupiter profile");
+
+        assert!(
+            jupiter.peak_convective_flux_w_cm2 > venus.peak_convective_flux_w_cm2
+                && venus.peak_convective_flux_w_cm2 > mars.peak_convective_flux_w_cm2,
+            "expected q_conv(Jupiter) > q_conv(Venus) > q_conv(Mars)"
+        );
+        assert!(jupiter.peak_decel_g > mars.peak_decel_g);
+
+        // Steeper flight-path angle increases peak deceleration proportionally to sin(|gamma|)
+        let mars_body = catalog.iter().find(|b| b.id == "mars").expect("mars body");
+        let shallow = compute_entry_aerothermal_profile(mars_body, Some(5.5), -10.0, 120.0, 0.75)
+            .expect("shallow");
+        let steep = compute_entry_aerothermal_profile(mars_body, Some(5.5), -20.0, 120.0, 0.75)
+            .expect("steep");
+        let expected_ratio = 20.0_f64.to_radians().sin() / 10.0_f64.to_radians().sin();
+        let actual_ratio = steep.peak_decel_g / shallow.peak_decel_g;
+        assert!(
+            (actual_ratio - expected_ratio).abs() < 1e-6,
+            "Allen-Eggers g_peak ratio mismatch: expected {expected_ratio}, got {actual_ratio}"
+        );
+
+        let json = audit.to_json_pretty().expect("json");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+        assert_eq!(
+            parsed["profiles"].as_array().map(|a| a.len()),
+            Some(ATMOSPHERE_WORLDS.len())
+        );
+        let csv = audit.to_csv();
+        assert_eq!(csv.lines().count(), ATMOSPHERE_WORLDS.len() + 1);
+    }
+}

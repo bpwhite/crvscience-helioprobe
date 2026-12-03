@@ -30,6 +30,7 @@ use helioprobe::l2_comets::compute_comet_ephemeris_sweep;
 use helioprobe::public_data::{
     fetch_jpl_sbdb_small_body, fetch_nasa_exoplanet, fetch_simbad_deep_sky,
 };
+use helioprobe::surface_ops::compute_atmospheric_entry_audit;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -96,6 +97,26 @@ enum Commands {
         /// Number of ephemeris steps
         #[arg(long, default_value_t = 25)]
         steps: usize,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compute Allen-Eggers ballistic entry deceleration and Sutton-Graves stagnation aerothermal heating across atmospheric worlds
+    EntryAudit {
+        /// Optional target body ID (omit to audit all 14 atmospheric catalog worlds)
+        target_id: Option<String>,
+        /// Atmospheric interface flight-path angle in degrees (negative downward)
+        #[arg(long, default_value_t = -12.0, allow_hyphen_values = true)]
+        gamma_deg: f64,
+        /// Entry vehicle ballistic coefficient m / (C_D * A) in kg/m^2
+        #[arg(long, default_value_t = 120.0)]
+        beta: f64,
+        /// Aeroshell stagnation nose radius in meters
+        #[arg(long, default_value_t = 0.75)]
+        nose_radius_m: f64,
         /// Output format (`table`, `json`, or `csv`)
         #[arg(long, default_value = "table")]
         format: String,
@@ -271,6 +292,79 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{rendered}");
                 }
             }
+            Commands::EntryAudit {
+                target_id,
+                gamma_deg,
+                beta,
+                nose_radius_m,
+                format,
+                output,
+            } => {
+                let catalog = bootstrap_catalog();
+                let audit = compute_atmospheric_entry_audit(
+                    &catalog,
+                    target_id.as_deref(),
+                    gamma_deg,
+                    beta,
+                    nose_radius_m,
+                );
+                if audit.profiles.is_empty() {
+                    return Err(format!(
+                        "No atmospheric target matched {:?}",
+                        target_id.unwrap_or_else(|| "all".into())
+                    )
+                    .into());
+                }
+                let rendered = match format.trim().to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    _ => {
+                        let mut out = format!(
+                            "HelioProbe Atmospheric Entry Aerothermal Corridor Audit (gamma={:.1} deg, beta={:.0} kg/m^2, Rn={:.2} m)\n{:<14} {:>7} {:>8} {:>9} {:>11} {:>9} {:>7}  {}\n",
+                            audit.flight_path_angle_deg,
+                            audit.ballistic_coeff_kg_m2,
+                            audit.nose_radius_m,
+                            "Target",
+                            "v_e",
+                            "Peak_g",
+                            "Alt_km",
+                            "q_W/cm2",
+                            "Q_kJ/cm2",
+                            "TPS%",
+                            "Corridor Regime"
+                        );
+                        for p in &audit.profiles {
+                            out.push_str(&format!(
+                                "{:<14} {:>7.2} {:>8.1} {:>9.1} {:>11.1} {:>9.2} {:>6.1}%  {}\n",
+                                p.body_id,
+                                p.entry_velocity_km_s,
+                                p.peak_decel_g,
+                                p.peak_decel_altitude_km,
+                                p.peak_convective_flux_w_cm2,
+                                p.integrated_heat_load_kj_cm2,
+                                p.tps_mass_fraction_pct,
+                                p.corridor_regime
+                            ));
+                        }
+                        out
+                    }
+                };
+                if let Some(ref out_path) = output {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(out_path, &rendered)?;
+                    println!(
+                        "Wrote Atmospheric Entry Aerothermal Audit ({}) to {}",
+                        format,
+                        out_path.display()
+                    );
+                } else {
+                    println!("{rendered}");
+                }
+            }
             Commands::Slots => {
                 let db = SaveDatabase::open(&cli.db)?;
                 let slots = db.list_slots()?;
@@ -399,6 +493,44 @@ mod tests {
                 assert_eq!(steps, 19);
                 assert_eq!(format, "csv");
                 assert_eq!(output, Some(PathBuf::from("exports/halley.csv")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_entry_audit_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "helioprobe",
+            "entry-audit",
+            "titan",
+            "--gamma-deg",
+            "-15.0",
+            "--beta",
+            "140.0",
+            "--nose-radius-m",
+            "0.8",
+            "--format",
+            "json",
+            "--output",
+            "exports/titan_entry.json",
+        ])
+        .expect("clap parses entry-audit");
+        match parsed.command {
+            Some(Commands::EntryAudit {
+                target_id,
+                gamma_deg,
+                beta,
+                nose_radius_m,
+                format,
+                output,
+            }) => {
+                assert_eq!(target_id.as_deref(), Some("titan"));
+                assert!((gamma_deg + 15.0).abs() < 1e-6);
+                assert!((beta - 140.0).abs() < 1e-6);
+                assert!((nose_radius_m - 0.8).abs() < 1e-6);
+                assert_eq!(format, "json");
+                assert_eq!(output, Some(PathBuf::from("exports/titan_entry.json")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }

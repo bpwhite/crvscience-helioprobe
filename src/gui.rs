@@ -43,8 +43,9 @@ use crate::renderer_3d::{
     ProjectedLabel,
 };
 use crate::surface_ops::{
-    has_substantial_atmosphere, supports_atmospheric_or_crash_probe, supports_ocean_cryobot,
-    supports_surface_lander, CapsulePhase, EntryProbePhase, SurfaceUnitKind,
+    compute_atmospheric_entry_audit, has_substantial_atmosphere,
+    supports_atmospheric_or_crash_probe, supports_ocean_cryobot, supports_surface_lander,
+    CapsulePhase, EntryProbePhase, SurfaceUnitKind,
 };
 use crate::tech_tree::{
     cryobot_points, sample_return_points, scan_band_points, TechBranch, TECH_TREE,
@@ -3479,6 +3480,33 @@ impl HelioProbeApp {
         }
     }
 
+    fn export_entry_audit_file(&mut self, catalog: &[CelestialBody], as_csv: bool) {
+        let audit = compute_atmospheric_entry_audit(catalog, None, -12.0, 120.0, 0.75);
+        let ext = if as_csv { "csv" } else { "json" };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export 14-World Atmospheric Entry Aerothermal Corridor Audit")
+            .add_filter(if as_csv { "CSV Audit" } else { "JSON Audit" }, &[ext])
+            .set_file_name(format!("helioprobe_entry_aerothermal_audit.{ext}"))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(audit.to_csv())
+            } else {
+                audit.to_json_pretty()
+            };
+            match content.and_then(|body| std::fs::write(&path, body).map_err(serde_json::Error::io))
+            {
+                Ok(()) => self.set_toast(format!(
+                    "Exported Atmospheric Entry Audit {} ({} worlds) -> {}",
+                    ext.to_ascii_uppercase(),
+                    audit.profiles.len(),
+                    path.display()
+                )),
+                Err(e) => self.set_toast(format!("Entry audit export failed: {e}")),
+            }
+        }
+    }
+
     fn build_palette_entries(&self, catalog: &[CelestialBody]) -> Vec<HelioPaletteEntry> {
         let mut entries = vec![
             HelioPaletteEntry {
@@ -3595,6 +3623,18 @@ impl HelioProbeApp {
             },
             HelioPaletteEntry {
                 category: "Export",
+                title: "Export 14-World Atmospheric Entry Aerothermal Audit CSV...".into(),
+                subtitle: "Allen-Eggers peak-g, Sutton-Graves heat flux & TPS mass fraction CSV".into(),
+                action: HelioPaletteAction::ExportEntryAuditCsv,
+            },
+            HelioPaletteEntry {
+                category: "Export",
+                title: "Export 14-World Atmospheric Entry Aerothermal Audit JSON...".into(),
+                subtitle: "Allen-Eggers deceleration & Sutton-Graves aerothermal corridor JSON".into(),
+                action: HelioPaletteAction::ExportEntryAuditJson,
+            },
+            HelioPaletteEntry {
+                category: "Export",
                 title: "Export Campaign Save JSON...".into(),
                 subtitle: "Write portable JSON campaign state to disk".into(),
                 action: HelioPaletteAction::ExportCampaignJson,
@@ -3683,6 +3723,12 @@ impl HelioProbeApp {
                 if let Some(comet) = catalog.iter().find(|b| b.id == *cid) {
                     self.export_comet_ephemeris_file(comet, false);
                 }
+            }
+            HelioPaletteAction::ExportEntryAuditCsv => {
+                self.export_entry_audit_file(catalog, true);
+            }
+            HelioPaletteAction::ExportEntryAuditJson => {
+                self.export_entry_audit_file(catalog, false);
             }
             HelioPaletteAction::ExportCampaignJson => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -3836,6 +3882,8 @@ enum HelioPaletteAction {
     ExportPorkchopJson,
     ExportCometEphemerisCsv(String),
     ExportCometEphemerisJson(String),
+    ExportEntryAuditCsv,
+    ExportEntryAuditJson,
     ExportCampaignJson,
     QuickSave,
 }
