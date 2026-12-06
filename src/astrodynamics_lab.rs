@@ -1051,6 +1051,293 @@ impl MissionTransferBudgetReport {
     }
 }
 
+/// NASA Deep Space Network (DSN) ground-station aperture profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DsnAntennaKind {
+    Dsn70m,
+    Dsn34mBwg,
+}
+
+impl DsnAntennaKind {
+    pub fn from_str_lossy(raw: &str) -> Self {
+        let lc = raw.trim().to_ascii_lowercase();
+        if lc.contains("34") {
+            Self::Dsn34mBwg
+        } else {
+            Self::Dsn70m
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dsn70m => "DSN 70m DSS",
+            Self::Dsn34mBwg => "DSN 34m BWG",
+        }
+    }
+
+    /// Ground-station figure of merit G/T (dB/K) at X-band (8.42 GHz) and Ka-band (32.0 GHz).
+    pub fn g_over_t_db_k(self) -> (f64, f64) {
+        match self {
+            Self::Dsn70m => (61.0, 65.5),
+            Self::Dsn34mBwg => (54.2, 64.5),
+        }
+    }
+}
+
+/// Deep Space Network RF downlink (X-band & Ka-band) and solar/MMRTG power-margin row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DsnLinkBudgetRow {
+    pub target_id: String,
+    pub target_name: String,
+    pub category: String,
+    pub helio_r_au: f64,
+    pub min_range_au: f64,
+    pub max_range_au: f64,
+    pub owlt_min_s: f64,
+    pub owlt_max_s: f64,
+    pub fspl_x_min_db: f64,
+    pub fspl_ka_min_db: f64,
+    pub cn0_x_min_db_hz: f64,
+    pub cn0_ka_min_db_hz: f64,
+    pub x_band_max_kbps: f64,
+    pub x_band_min_kbps: f64,
+    pub ka_band_max_kbps: f64,
+    pub ka_band_min_kbps: f64,
+    pub solar_flux_w_m2: f64,
+    pub solar_array_power_w: f64,
+    pub mmrtg_power_5yr_w: f64,
+    pub power_recommendation: String,
+}
+
+/// Multi-target DSN RF Link Budget & Solar/RTG Power-Margin Audit report.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DsnLinkPowerAudit {
+    pub dish_diameter_m: f64,
+    pub tx_power_w: f64,
+    pub dsn_antenna: String,
+    pub rows: Vec<DsnLinkBudgetRow>,
+}
+
+/// Compute Friis free-space path loss in dB for distance `d_m` (meters) and frequency `freq_hz` (Hz).
+pub fn friis_fspl_db(d_m: f64, freq_hz: f64) -> f64 {
+    const C_M_S: f64 = 299_792_458.0;
+    let d = d_m.max(1.0);
+    let arg = (4.0 * std::f64::consts::PI * d * freq_hz.max(1.0)) / C_M_S;
+    20.0 * arg.log10()
+}
+
+/// Compute Deep Space Network X-band (8.42 GHz) & Ka-band (32.0 GHz) RF downlink rates,
+/// one-way light time (OWLT), and Solar vs. MMRTG power margins across catalog targets.
+pub fn compute_dsn_link_power_audit(
+    catalog: &[CelestialBody],
+    target_id: Option<&str>,
+    dish_diameter_m: f64,
+    tx_power_w: f64,
+    dsn_antenna: DsnAntennaKind,
+) -> DsnLinkPowerAudit {
+    const C_M_S: f64 = 299_792_458.0;
+    const AU_KM: f64 = 149_597_870.7;
+    const K_BOLTZ_DBW: f64 = -228.599_167;
+    const X_FREQ_HZ: f64 = 8.42e9;
+    const KA_FREQ_HZ: f64 = 32.0e9;
+    const HGA_EFF: f64 = 0.60;
+    const TX_LOSS_DB: f64 = 1.5;
+    const X_ATM_LOSS_DB: f64 = 1.5;
+    const KA_ATM_LOSS_DB: f64 = 3.5;
+    const REQ_EB_N0_PLUS_MARGIN_DB: f64 = 5.5; // 2.5 dB CCSDS LDPC + 3.0 dB margin
+    const SOLAR_CONST_W_M2: f64 = 1361.0;
+    const SOLAR_WING_AREA_M2: f64 = 15.0;
+    const SOLAR_CELL_EFF: f64 = 0.30;
+    const MMRTG_BOL_W: f64 = 110.0;
+    const PU238_HALF_LIFE_YR: f64 = 87.7;
+
+    let dish = dish_diameter_m.clamp(0.3, 12.0);
+    let tx_w = tx_power_w.clamp(1.0, 500.0);
+    let tx_dbw = 10.0 * tx_w.log10();
+
+    let hga_gain_dbi = |freq_hz: f64| -> f64 {
+        let lambda = C_M_S / freq_hz;
+        let g = HGA_EFF * (std::f64::consts::PI * dish / lambda).powi(2);
+        10.0 * g.max(1.0).log10()
+    };
+    let eirp_x = tx_dbw + hga_gain_dbi(X_FREQ_HZ) - TX_LOSS_DB;
+    let eirp_ka = tx_dbw + hga_gain_dbi(KA_FREQ_HZ) - TX_LOSS_DB;
+    let (gt_x, gt_ka) = dsn_antenna.g_over_t_db_k();
+    let mmrtg_5yr = MMRTG_BOL_W * 0.5_f64.powf(5.0 / PU238_HALF_LIFE_YR);
+
+    let filter_key = target_id.map(|s| s.trim().to_ascii_lowercase());
+    let mut rows = Vec::new();
+    for body in catalog {
+        if let Some(ref key) = filter_key {
+            if body.id != *key {
+                continue;
+            }
+        } else if matches!(
+            body.category,
+            BodyCategory::Star | BodyCategory::Exoplanet | BodyCategory::Nebula
+        ) || body.id == "earth"
+        {
+            continue;
+        }
+        if body.distance_ly > 0.0 {
+            continue;
+        }
+
+        let helio_r_au = if body.id == "sun_earth_l2" {
+            1.010_03
+        } else if let Some(ref pid) = body.parent_id {
+            catalog
+                .iter()
+                .find(|b| b.id == *pid)
+                .map(|p| p.semi_major_axis_au.max(0.1))
+                .unwrap_or(1.0)
+        } else {
+            body.semi_major_axis_au.max(0.1)
+        };
+
+        let (min_range_au, max_range_au) = if body.id == "sun_earth_l2" {
+            (0.010_03, 0.010_03)
+        } else if body.id == "moon" {
+            (384_400.0 / AU_KM, 405_500.0 / AU_KM)
+        } else {
+            ((helio_r_au - 1.0).abs().max(0.05), helio_r_au + 1.0)
+        };
+
+        let d_min_km = min_range_au * AU_KM;
+        let d_max_km = max_range_au * AU_KM;
+        let owlt_min_s = d_min_km / (C_M_S * 1e-3);
+        let owlt_max_s = d_max_km / (C_M_S * 1e-3);
+
+        let fspl_x_min = friis_fspl_db(d_min_km * 1000.0, X_FREQ_HZ);
+        let fspl_x_max = friis_fspl_db(d_max_km * 1000.0, X_FREQ_HZ);
+        let fspl_ka_min = friis_fspl_db(d_min_km * 1000.0, KA_FREQ_HZ);
+        let fspl_ka_max = friis_fspl_db(d_max_km * 1000.0, KA_FREQ_HZ);
+
+        let cn0_x_min = eirp_x - fspl_x_min + gt_x - K_BOLTZ_DBW - X_ATM_LOSS_DB;
+        let cn0_x_max = eirp_x - fspl_x_max + gt_x - K_BOLTZ_DBW - X_ATM_LOSS_DB;
+        let cn0_ka_min = eirp_ka - fspl_ka_min + gt_ka - K_BOLTZ_DBW - KA_ATM_LOSS_DB;
+        let cn0_ka_max = eirp_ka - fspl_ka_max + gt_ka - K_BOLTZ_DBW - KA_ATM_LOSS_DB;
+
+        let to_kbps = |cn0_db_hz: f64| -> f64 {
+            let rate_bps = 10.0_f64.powf((cn0_db_hz - REQ_EB_N0_PLUS_MARGIN_DB) / 10.0);
+            (rate_bps / 1000.0).max(0.0)
+        };
+
+        let solar_flux = SOLAR_CONST_W_M2 / (helio_r_au * helio_r_au);
+        let solar_power = solar_flux * SOLAR_WING_AREA_M2 * SOLAR_CELL_EFF;
+        let power_rec = if solar_power >= 350.0 {
+            "Solar Array"
+        } else if solar_power >= 120.0 {
+            "Solar-LILT (Juno-class)"
+        } else {
+            "MMRTG / Pu-238 RTG"
+        };
+
+        rows.push(DsnLinkBudgetRow {
+            target_id: body.id.clone(),
+            target_name: body.name.clone(),
+            category: format!("{:?}", body.category),
+            helio_r_au,
+            min_range_au,
+            max_range_au,
+            owlt_min_s,
+            owlt_max_s,
+            fspl_x_min_db: fspl_x_min,
+            fspl_ka_min_db: fspl_ka_min,
+            cn0_x_min_db_hz: cn0_x_min,
+            cn0_ka_min_db_hz: cn0_ka_min,
+            x_band_max_kbps: to_kbps(cn0_x_min),
+            x_band_min_kbps: to_kbps(cn0_x_max),
+            ka_band_max_kbps: to_kbps(cn0_ka_min),
+            ka_band_min_kbps: to_kbps(cn0_ka_max),
+            solar_flux_w_m2: solar_flux,
+            solar_array_power_w: solar_power,
+            mmrtg_power_5yr_w: mmrtg_5yr,
+            power_recommendation: power_rec.to_string(),
+        });
+    }
+
+    DsnLinkPowerAudit {
+        dish_diameter_m: dish,
+        tx_power_w: tx_w,
+        dsn_antenna: dsn_antenna.label().to_string(),
+        rows,
+    }
+}
+
+impl DsnLinkPowerAudit {
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize DSN link budget audit JSON: {e}"))
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "target_id,target_name,category,helio_r_au,min_range_au,max_range_au,owlt_min_s,owlt_max_s,fspl_x_min_db,fspl_ka_min_db,cn0_x_min_db_hz,cn0_ka_min_db_hz,x_band_max_kbps,x_band_min_kbps,ka_band_max_kbps,ka_band_min_kbps,solar_flux_w_m2,solar_array_power_w,mmrtg_power_5yr_w,power_recommendation\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},\"{}\",{},{:.4},{:.5},{:.5},{:.2},{:.2},{:.2},{:.2},{:.2},{:.2},{:.3},{:.3},{:.3},{:.3},{:.2},{:.2},{:.2},\"{}\"\n",
+                r.target_id,
+                r.target_name.replace('"', "\"\""),
+                r.category,
+                r.helio_r_au,
+                r.min_range_au,
+                r.max_range_au,
+                r.owlt_min_s,
+                r.owlt_max_s,
+                r.fspl_x_min_db,
+                r.fspl_ka_min_db,
+                r.cn0_x_min_db_hz,
+                r.cn0_ka_min_db_hz,
+                r.x_band_max_kbps,
+                r.x_band_min_kbps,
+                r.ka_band_max_kbps,
+                r.ka_band_min_kbps,
+                r.solar_flux_w_m2,
+                r.solar_array_power_w,
+                r.mmrtg_power_5yr_w,
+                r.power_recommendation,
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "HelioProbe DSN RF Link Budget & Solar/RTG Power Audit | HGA {:.1} m | Tx {:.1} W | {}\n\
+             {:<18} {:>6} {:>9} {:>10} {:>10} {:>9} {:>8} {:<22}\n\
+             {}\n",
+            self.dish_diameter_m,
+            self.tx_power_w,
+            self.dsn_antenna,
+            "Target",
+            "r(AU)",
+            "OWLT(min)",
+            "X(kbps)",
+            "Ka(kbps)",
+            "S(W/m2)",
+            "P_sol(W)",
+            "Power Bus",
+            "-".repeat(98)
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{:<18} {:>6.2} {:>9.2} {:>10.1} {:>10.1} {:>9.1} {:>8.1} {:<22}\n",
+                r.target_name.chars().take(18).collect::<String>(),
+                r.helio_r_au,
+                r.owlt_min_s / 60.0,
+                r.x_band_max_kbps,
+                r.ka_band_max_kbps,
+                r.solar_flux_w_m2,
+                r.solar_array_power_w,
+                r.power_recommendation
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1119,5 +1406,45 @@ mod tests {
         let json = grid.to_json_pretty("mars").expect("porkchop JSON");
         let val: serde_json::Value = serde_json::from_str(&json).expect("parse porkchop JSON");
         assert_eq!(val["cells"].as_array().map(|a| a.len()), Some(80));
+    }
+
+    #[test]
+    fn dsn_link_budget_audit_verifies_fspl_scaling_owlt_and_solar_rtg_crossover() {
+        // Exact Friis FSPL doubling law: doubling distance adds 20*log10(2) = +6.0206 dB
+        let fspl_1au = friis_fspl_db(149_597_870_700.0, 8.42e9);
+        let fspl_2au = friis_fspl_db(2.0 * 149_597_870_700.0, 8.42e9);
+        assert!(
+            ((fspl_2au - fspl_1au) - 20.0 * 2.0_f64.log10()).abs() < 1e-9,
+            "FSPL doubling must add +6.0206 dB"
+        );
+
+        let catalog = bootstrap_catalog();
+        let audit = compute_dsn_link_power_audit(&catalog, None, 3.0, 25.0, DsnAntennaKind::Dsn70m);
+        assert!(audit.rows.len() >= 20, "expected >= 20 Solar System targets");
+
+        let mars = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "mars")
+            .expect("mars row");
+        let saturn = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "saturn")
+            .expect("saturn row");
+        // Mars is solar-powered; Saturn requires MMRTG and has lower downlink rate & longer OWLT
+        assert_eq!(mars.power_recommendation, "Solar Array");
+        assert_eq!(saturn.power_recommendation, "MMRTG / Pu-238 RTG");
+        assert!(mars.x_band_max_kbps > saturn.x_band_max_kbps * 100.0);
+        assert!(saturn.owlt_min_s > mars.owlt_min_s * 10.0);
+        assert!(mars.ka_band_max_kbps > mars.x_band_max_kbps);
+
+        let csv = audit.to_csv();
+        assert_eq!(csv.lines().count(), audit.rows.len() + 1);
+        assert!(csv.contains("fspl_x_min_db,fspl_ka_min_db"));
+        let json = audit.to_json_pretty().expect("serialize DSN link JSON");
+        let parsed: DsnLinkPowerAudit =
+            serde_json::from_str(&json).expect("deserialize DSN link JSON");
+        assert_eq!(parsed.rows.len(), audit.rows.len());
     }
 }

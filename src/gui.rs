@@ -19,9 +19,9 @@
 //! - Right Dock: 8-tab Science & Engineering Console (`Scanner`, `L2 & Comets`, `Windows`, `Landers`, `Tech Lab`, `Awards`, `Public Data`, `Saves`)
 
 use crate::astrodynamics_lab::{
-    compute_gravity_assist, compute_multi_target_transfer_budget,
-    compute_porkchop_grid_with_offsets, compute_tsiolkovsky_mass_budget, PorkchopGrid,
-    ASSIST_CANDIDATE_IDS,
+    compute_dsn_link_power_audit, compute_gravity_assist, compute_multi_target_transfer_budget,
+    compute_porkchop_grid_with_offsets, compute_tsiolkovsky_mass_budget, DsnAntennaKind,
+    PorkchopGrid, ASSIST_CANDIDATE_IDS,
 };
 use crate::catalog::{bootstrap_catalog, BodyCategory, CelestialBody, ScanBand};
 use crate::gamification::{AchievementDef, CampaignState, SaveDatabase, ACHIEVEMENTS};
@@ -3507,6 +3507,34 @@ impl HelioProbeApp {
         }
     }
 
+    fn export_link_budget_file(&mut self, catalog: &[CelestialBody], as_csv: bool) {
+        let audit = compute_dsn_link_power_audit(catalog, None, 3.0, 25.0, DsnAntennaKind::Dsn70m);
+        let ext = if as_csv { "csv" } else { "json" };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export DSN RF Link Budget & Solar/RTG Power Audit")
+            .add_filter(if as_csv { "CSV Audit" } else { "JSON Audit" }, &[ext])
+            .set_file_name(format!("helioprobe_dsn_link_power_audit.{ext}"))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(audit.to_csv())
+            } else {
+                audit.to_json_pretty()
+            };
+            match content.and_then(|body| {
+                std::fs::write(&path, body).map_err(|e| format!("Failed to write file: {e}"))
+            }) {
+                Ok(()) => self.set_toast(format!(
+                    "Exported DSN Link & Power Audit {} ({} targets) -> {}",
+                    ext.to_ascii_uppercase(),
+                    audit.rows.len(),
+                    path.display()
+                )),
+                Err(e) => self.set_toast(format!("DSN link budget export failed: {e}")),
+            }
+        }
+    }
+
     fn build_palette_entries(&self, catalog: &[CelestialBody]) -> Vec<HelioPaletteEntry> {
         let mut entries = vec![
             HelioPaletteEntry {
@@ -3635,6 +3663,18 @@ impl HelioProbeApp {
             },
             HelioPaletteEntry {
                 category: "Export",
+                title: "Export DSN RF Link Budget & Solar/RTG Power Audit CSV...".into(),
+                subtitle: "Friis X/Ka-band downlink kbps, OWLT & Solar vs. MMRTG power CSV".into(),
+                action: HelioPaletteAction::ExportLinkBudgetCsv,
+            },
+            HelioPaletteEntry {
+                category: "Export",
+                title: "Export DSN RF Link Budget & Solar/RTG Power Audit JSON...".into(),
+                subtitle: "Deep Space Network 70m X/Ka-band link margin & power bus JSON".into(),
+                action: HelioPaletteAction::ExportLinkBudgetJson,
+            },
+            HelioPaletteEntry {
+                category: "Export",
                 title: "Export Campaign Save JSON...".into(),
                 subtitle: "Write portable JSON campaign state to disk".into(),
                 action: HelioPaletteAction::ExportCampaignJson,
@@ -3729,6 +3769,12 @@ impl HelioProbeApp {
             }
             HelioPaletteAction::ExportEntryAuditJson => {
                 self.export_entry_audit_file(catalog, false);
+            }
+            HelioPaletteAction::ExportLinkBudgetCsv => {
+                self.export_link_budget_file(catalog, true);
+            }
+            HelioPaletteAction::ExportLinkBudgetJson => {
+                self.export_link_budget_file(catalog, false);
             }
             HelioPaletteAction::ExportCampaignJson => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -3884,6 +3930,8 @@ enum HelioPaletteAction {
     ExportCometEphemerisJson(String),
     ExportEntryAuditCsv,
     ExportEntryAuditJson,
+    ExportLinkBudgetCsv,
+    ExportLinkBudgetJson,
     ExportCampaignJson,
     QuickSave,
 }

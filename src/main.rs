@@ -19,8 +19,8 @@
 use clap::{Parser, Subcommand};
 use eframe::egui;
 use helioprobe::astrodynamics_lab::{
-    compute_gravity_assist, compute_multi_target_transfer_budget, compute_porkchop_grid,
-    ASSIST_CANDIDATE_IDS,
+    compute_dsn_link_power_audit, compute_gravity_assist, compute_multi_target_transfer_budget,
+    compute_porkchop_grid, DsnAntennaKind, ASSIST_CANDIDATE_IDS,
 };
 use helioprobe::catalog::bootstrap_catalog;
 use helioprobe::gamification::SaveDatabase;
@@ -117,6 +117,26 @@ enum Commands {
         /// Aeroshell stagnation nose radius in meters
         #[arg(long, default_value_t = 0.75)]
         nose_radius_m: f64,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compute Deep Space Network (DSN) X/Ka-band RF downlink rates, OWLT, and Solar vs. MMRTG power margins
+    LinkBudget {
+        /// Optional target body ID (omit to audit all Solar System catalog targets)
+        target_id: Option<String>,
+        /// Spacecraft High-Gain Antenna (HGA) dish diameter in meters
+        #[arg(long, default_value_t = 3.0)]
+        dish_m: f64,
+        /// RF transmitter output power in watts
+        #[arg(long, default_value_t = 25.0)]
+        tx_watts: f64,
+        /// NASA DSN ground-station aperture (`70m` or `34m`)
+        #[arg(long, default_value = "70m")]
+        dsn_antenna: String,
         /// Output format (`table`, `json`, or `csv`)
         #[arg(long, default_value = "table")]
         format: String,
@@ -365,6 +385,51 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{rendered}");
                 }
             }
+            Commands::LinkBudget {
+                target_id,
+                dish_m,
+                tx_watts,
+                dsn_antenna,
+                format,
+                output,
+            } => {
+                let catalog = bootstrap_catalog();
+                let antenna = DsnAntennaKind::from_str_lossy(&dsn_antenna);
+                let audit = compute_dsn_link_power_audit(
+                    &catalog,
+                    target_id.as_deref(),
+                    dish_m,
+                    tx_watts,
+                    antenna,
+                );
+                if audit.rows.is_empty() {
+                    return Err(format!(
+                        "No Solar System target matched {:?}",
+                        target_id.unwrap_or_else(|| "all".into())
+                    )
+                    .into());
+                }
+                let rendered = match format.trim().to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    _ => audit.format_table(),
+                };
+                if let Some(ref out_path) = output {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(out_path, &rendered)?;
+                    println!(
+                        "Wrote DSN Link Budget & Power Audit ({}) to {}",
+                        format,
+                        out_path.display()
+                    );
+                } else {
+                    println!("{rendered}");
+                }
+            }
             Commands::Slots => {
                 let db = SaveDatabase::open(&cli.db)?;
                 let slots = db.list_slots()?;
@@ -531,6 +596,44 @@ mod tests {
                 assert!((nose_radius_m - 0.8).abs() < 1e-6);
                 assert_eq!(format, "json");
                 assert_eq!(output, Some(PathBuf::from("exports/titan_entry.json")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_link_budget_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "helioprobe",
+            "link-budget",
+            "europa",
+            "--dish-m",
+            "3.5",
+            "--tx-watts",
+            "30.0",
+            "--dsn-antenna",
+            "34m",
+            "--format",
+            "csv",
+            "--output",
+            "exports/europa_dsn.csv",
+        ])
+        .expect("clap parses link-budget");
+        match parsed.command {
+            Some(Commands::LinkBudget {
+                target_id,
+                dish_m,
+                tx_watts,
+                dsn_antenna,
+                format,
+                output,
+            }) => {
+                assert_eq!(target_id.as_deref(), Some("europa"));
+                assert!((dish_m - 3.5).abs() < 1e-6);
+                assert!((tx_watts - 30.0).abs() < 1e-6);
+                assert_eq!(dsn_antenna, "34m");
+                assert_eq!(format, "csv");
+                assert_eq!(output, Some(PathBuf::from("exports/europa_dsn.csv")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }
