@@ -1118,6 +1118,294 @@ pub struct DsnLinkPowerAudit {
     pub rows: Vec<DsnLinkBudgetRow>,
 }
 
+/// Per-target Hohmann vs. Bi-Elliptic vs. Edelbaum low-thrust trade-off, Oberth capture sensitivity,
+/// and Stefan-Boltzmann spacecraft radiative thermal equilibrium audit row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissionTradeThermalRow {
+    pub target_id: String,
+    pub target_name: String,
+    pub category: String,
+    pub helio_r_au: f64,
+    pub inclination_deg: f64,
+    pub dv_hohmann_km_s: f64,
+    pub dv_bielliptic_km_s: f64,
+    pub bielliptic_beats_hohmann: bool,
+    pub dv_edelbaum_km_s: f64,
+    pub oberth_cap_low_km_s: f64,
+    pub oberth_cap_high_km_s: f64,
+    pub oberth_dv_savings_km_s: f64,
+    pub chem_payload_frac: f64,
+    pub sep_payload_frac: f64,
+    pub nep_payload_frac: f64,
+    pub eq_sphere_temp_k: f64,
+    pub subsolar_plate_temp_k: f64,
+    pub thermal_regime: String,
+    pub recommended_architecture: String,
+}
+
+/// Multi-target Orbital Transfer Trade-Off, Oberth Capture & Radiative Thermal Equilibrium Audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MissionTradeThermalAudit {
+    pub solar_absorptivity: f64,
+    pub ir_emissivity: f64,
+    pub bielliptic_apoapsis_mult: f64,
+    pub rows: Vec<MissionTradeThermalRow>,
+}
+
+/// Exact Stefan-Boltzmann spherical equilibrium temperature `T_eq` (K) for irradiance `S` (W/m^2),
+/// solar absorptivity `alpha_s`, and thermal IR emissivity `epsilon_ir`.
+pub fn stefan_boltzmann_sphere_temp_k(
+    solar_flux_w_m2: f64,
+    alpha_s: f64,
+    epsilon_ir: f64,
+) -> f64 {
+    const SIGMA_SB: f64 = 5.670_374_419e-8;
+    let num = solar_flux_w_m2.max(0.0) * alpha_s.clamp(0.01, 1.0);
+    let den = 4.0 * epsilon_ir.clamp(0.01, 1.0) * SIGMA_SB;
+    (num / den).powf(0.25)
+}
+
+/// Exact Edelbaum (1961) continuous low-thrust heliocentric spiral delta-v (km/s) between circular
+/// heliocentric radii `r1_au` and `r2_au` with plane change `delta_i_deg`.
+pub fn edelbaum_low_thrust_dv_km_s(r1_au: f64, r2_au: f64, delta_i_deg: f64) -> f64 {
+    const MU_SUN_KM3_S2: f64 = 1.327_124_400_18e11;
+    const AU_KM: f64 = 149_597_870.7;
+    let v1 = (MU_SUN_KM3_S2 / (r1_au.max(0.05) * AU_KM)).sqrt();
+    let v2 = (MU_SUN_KM3_S2 / (r2_au.max(0.05) * AU_KM)).sqrt();
+    let di_rad = delta_i_deg.abs().min(180.0).to_radians();
+    let cos_term = (0.5 * std::f64::consts::PI * di_rad).cos();
+    (v1 * v1 + v2 * v2 - 2.0 * v1 * v2 * cos_term)
+        .max(0.0)
+        .sqrt()
+}
+
+/// Compute Hohmann vs. Bi-Elliptic vs. Edelbaum low-thrust delta-v trade-off, fixed-energy Oberth
+/// periapsis capture savings, Tsiolkovsky payload fractions, and Stefan-Boltzmann radiative thermal
+/// equilibrium temperatures across catalog targets.
+pub fn compute_mission_trade_thermal_audit(
+    catalog: &[CelestialBody],
+    target_id: Option<&str>,
+    solar_absorptivity: f64,
+    ir_emissivity: f64,
+    bielliptic_apoapsis_mult: f64,
+) -> MissionTradeThermalAudit {
+    const MU_SUN_KM3_S2: f64 = 1.327_124_400_18e11;
+    const AU_KM: f64 = 149_597_870.7;
+    const SOLAR_CONST_W_M2: f64 = 1361.0;
+
+    let alpha_s = solar_absorptivity.clamp(0.05, 1.0);
+    let eps_ir = ir_emissivity.clamp(0.05, 1.0);
+    let bi_mult = bielliptic_apoapsis_mult.clamp(1.5, 25.0);
+    let r1_km = 1.0 * AU_KM;
+    let v1 = (MU_SUN_KM3_S2 / r1_km).sqrt();
+
+    let filter_key = target_id.map(|s| s.trim().to_ascii_lowercase());
+    let mut rows = Vec::new();
+    for body in catalog {
+        if let Some(ref key) = filter_key {
+            if body.id != *key {
+                continue;
+            }
+        } else if matches!(
+            body.category,
+            BodyCategory::Star | BodyCategory::Exoplanet | BodyCategory::Nebula
+        ) || body.id == "earth"
+        {
+            continue;
+        }
+        if body.distance_ly > 0.0 {
+            continue;
+        }
+
+        let (helio_r_au, inc_deg) = if body.id == "sun_earth_l2" {
+            (1.010_03, 0.0)
+        } else if let Some(ref pid) = body.parent_id {
+            catalog
+                .iter()
+                .find(|b| b.id == *pid)
+                .map(|p| (p.semi_major_axis_au.max(0.1), p.inclination_deg))
+                .unwrap_or((1.0, 0.0))
+        } else {
+            (body.semi_major_axis_au.max(0.1), body.inclination_deg)
+        };
+
+        let r2_km = helio_r_au * AU_KM;
+        let v2 = (MU_SUN_KM3_S2 / r2_km).sqrt();
+
+        // Exact coplanar Hohmann transfer
+        let a_h = 0.5 * (r1_km + r2_km);
+        let dv_h1 = ((MU_SUN_KM3_S2 * (2.0 / r1_km - 1.0 / a_h)).max(0.0).sqrt() - v1).abs();
+        let dv_h2 = (v2 - (MU_SUN_KM3_S2 * (2.0 / r2_km - 1.0 / a_h)).max(0.0).sqrt()).abs();
+        let dv_hohmann = dv_h1 + dv_h2;
+
+        // Exact Bi-Elliptic transfer via intermediate apoapsis r_b = bi_mult * max(r1, r2)
+        let r_b = bi_mult * r1_km.max(r2_km);
+        let a_b1 = 0.5 * (r1_km + r_b);
+        let a_b2 = 0.5 * (r_b + r2_km);
+        let dv_b1 = ((MU_SUN_KM3_S2 * (2.0 / r1_km - 1.0 / a_b1)).max(0.0).sqrt() - v1).abs();
+        let v_rb1 = (MU_SUN_KM3_S2 * (2.0 / r_b - 1.0 / a_b1)).max(0.0).sqrt();
+        let v_rb2 = (MU_SUN_KM3_S2 * (2.0 / r_b - 1.0 / a_b2)).max(0.0).sqrt();
+        let dv_b2 = (v_rb2 - v_rb1).abs();
+        let dv_b3 = (v2 - (MU_SUN_KM3_S2 * (2.0 / r2_km - 1.0 / a_b2)).max(0.0).sqrt()).abs();
+        let dv_bielliptic = dv_b1 + dv_b2 + dv_b3;
+        let bielliptic_beats_hohmann = dv_bielliptic + 1e-6 < dv_hohmann;
+
+        // Exact Edelbaum (1961) continuous low-thrust spiral including orbital inclination
+        let dv_edelbaum = edelbaum_low_thrust_dv_km_s(1.0, helio_r_au, inc_deg);
+
+        // Fixed-energy Oberth Effect capture comparison (a_cap = 8 * R_body, r_p = 1.15 R vs 3.0 R)
+        let gm = body.gm_km3_s2();
+        let r_body = body.radius_km.max(10.0);
+        let (oberth_cap_low, oberth_cap_high, oberth_savings) = if gm > 1.0 {
+            let a_cap = 8.0 * r_body;
+            let v_inf = dv_h2.max(0.5);
+            let cap_at = |r_p: f64| -> f64 {
+                let v_hyp = (v_inf * v_inf + 2.0 * gm / r_p).sqrt();
+                let v_ell = (2.0 * gm / r_p - gm / a_cap).max(0.0).sqrt();
+                (v_hyp - v_ell).max(0.0)
+            };
+            let low = cap_at(1.15 * r_body);
+            let high = cap_at(3.00 * r_body);
+            (low, high, (high - low).max(0.0))
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+
+        let chem_budget =
+            compute_tsiolkovsky_mass_budget(dv_hohmann.min(dv_bielliptic), PropulsionBus::ChemicalCentaur);
+        let sep_budget =
+            compute_tsiolkovsky_mass_budget(dv_edelbaum, PropulsionBus::SolarElectricIon);
+        let nep_budget =
+            compute_tsiolkovsky_mass_budget(dv_edelbaum, PropulsionBus::RtgNuclearElectric);
+
+        // Radiative thermal equilibrium (Stefan-Boltzmann)
+        let solar_flux = SOLAR_CONST_W_M2 / (helio_r_au * helio_r_au);
+        let eq_sphere_temp_k = stefan_boltzmann_sphere_temp_k(solar_flux, alpha_s, eps_ir);
+        let subsolar_plate_temp_k = eq_sphere_temp_k * 4.0_f64.powf(0.25);
+
+        let thermal_regime = if eq_sphere_temp_k >= 310.0 {
+            "Sunshield / Active Louver Cooling"
+        } else if eq_sphere_temp_k >= 170.0 {
+            "Nominal Passive MLI & Radiators"
+        } else {
+            "RHU / Cryogenic Heater Required"
+        };
+
+        let recommended_architecture = if helio_r_au >= 4.0 {
+            if bielliptic_beats_hohmann {
+                "Bi-Elliptic / NEP + MMRTG"
+            } else {
+                "Nuclear Electric (NEP) + Oberth Capture"
+            }
+        } else if sep_budget.payload_mass_fraction > chem_budget.payload_mass_fraction + 0.15 {
+            "Solar Electric (SEP) Spiral"
+        } else {
+            "Chemical Hohmann + Oberth Capture"
+        };
+
+        rows.push(MissionTradeThermalRow {
+            target_id: body.id.clone(),
+            target_name: body.name.clone(),
+            category: format!("{:?}", body.category),
+            helio_r_au,
+            inclination_deg: inc_deg,
+            dv_hohmann_km_s: dv_hohmann,
+            dv_bielliptic_km_s: dv_bielliptic,
+            bielliptic_beats_hohmann,
+            dv_edelbaum_km_s: dv_edelbaum,
+            oberth_cap_low_km_s: oberth_cap_low,
+            oberth_cap_high_km_s: oberth_cap_high,
+            oberth_dv_savings_km_s: oberth_savings,
+            chem_payload_frac: chem_budget.payload_mass_fraction,
+            sep_payload_frac: sep_budget.payload_mass_fraction,
+            nep_payload_frac: nep_budget.payload_mass_fraction,
+            eq_sphere_temp_k,
+            subsolar_plate_temp_k,
+            thermal_regime: thermal_regime.to_string(),
+            recommended_architecture: recommended_architecture.to_string(),
+        });
+    }
+
+    MissionTradeThermalAudit {
+        solar_absorptivity: alpha_s,
+        ir_emissivity: eps_ir,
+        bielliptic_apoapsis_mult: bi_mult,
+        rows,
+    }
+}
+
+impl MissionTradeThermalAudit {
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize mission trade & thermal audit JSON: {e}"))
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "target_id,target_name,category,helio_r_au,inclination_deg,dv_hohmann_km_s,dv_bielliptic_km_s,bielliptic_beats_hohmann,dv_edelbaum_km_s,oberth_cap_low_km_s,oberth_cap_high_km_s,oberth_dv_savings_km_s,chem_payload_frac,sep_payload_frac,nep_payload_frac,eq_sphere_temp_k,subsolar_plate_temp_k,thermal_regime,recommended_architecture\n",
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{},\"{}\",{},{:.4},{:.2},{:.3},{:.3},{},{:.3},{:.3},{:.3},{:.3},{:.4},{:.4},{:.4},{:.2},{:.2},\"{}\",\"{}\"\n",
+                r.target_id,
+                r.target_name.replace('"', "\"\""),
+                r.category,
+                r.helio_r_au,
+                r.inclination_deg,
+                r.dv_hohmann_km_s,
+                r.dv_bielliptic_km_s,
+                r.bielliptic_beats_hohmann,
+                r.dv_edelbaum_km_s,
+                r.oberth_cap_low_km_s,
+                r.oberth_cap_high_km_s,
+                r.oberth_dv_savings_km_s,
+                r.chem_payload_frac,
+                r.sep_payload_frac,
+                r.nep_payload_frac,
+                r.eq_sphere_temp_k,
+                r.subsolar_plate_temp_k,
+                r.thermal_regime,
+                r.recommended_architecture,
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "HelioProbe Mission Trade & Radiative Thermal Audit | alpha_s={:.2}, eps_ir={:.2}, r_b={:.1}x\n\
+             {:<16} {:>6} {:>7} {:>7} {:>8} {:>7} {:>6} {:<28}\n\
+             {}\n",
+            self.solar_absorptivity,
+            self.ir_emissivity,
+            self.bielliptic_apoapsis_mult,
+            "Target",
+            "r(AU)",
+            "Hoh_dV",
+            "BiE_dV",
+            "Edel_dV",
+            "Oberth",
+            "T_eq(K)",
+            "Thermal / Architecture",
+            "-".repeat(96)
+        );
+        for r in &self.rows {
+            out.push_str(&format!(
+                "{:<16} {:>6.2} {:>7.2} {:>7.2} {:>8.2} {:>7.2} {:>6.1} {:<28}\n",
+                r.target_name.chars().take(16).collect::<String>(),
+                r.helio_r_au,
+                r.dv_hohmann_km_s,
+                r.dv_bielliptic_km_s,
+                r.dv_edelbaum_km_s,
+                r.oberth_dv_savings_km_s,
+                r.eq_sphere_temp_k,
+                r.recommended_architecture.chars().take(28).collect::<String>(),
+            ));
+        }
+        out
+    }
+}
+
 /// Compute Friis free-space path loss in dB for distance `d_m` (meters) and frequency `freq_hz` (Hz).
 pub fn friis_fspl_db(d_m: f64, freq_hz: f64) -> f64 {
     const C_M_S: f64 = 299_792_458.0;
@@ -1445,6 +1733,72 @@ mod tests {
         let json = audit.to_json_pretty().expect("serialize DSN link JSON");
         let parsed: DsnLinkPowerAudit =
             serde_json::from_str(&json).expect("deserialize DSN link JSON");
+        assert_eq!(parsed.rows.len(), audit.rows.len());
+    }
+
+    #[test]
+    fn mission_trade_thermal_audit_verifies_stefan_boltzmann_edelbaum_bielliptic_and_oberth() {
+        // Exact Stefan-Boltzmann blackbody sphere (alpha=1, eps=1) at 1 AU (1361 W/m^2) = 278.3214 K
+        let t_1au_bb = stefan_boltzmann_sphere_temp_k(1361.0, 1.0, 1.0);
+        assert!(
+            (t_1au_bb - 278.3214).abs() < 1e-3,
+            "1 AU blackbody sphere equilibrium should be ~278.3214 K, got {t_1au_bb}"
+        );
+        // Exact Edelbaum coplanar (di=0) delta-v equals |v1 - v2|
+        let edel_coplanar = edelbaum_low_thrust_dv_km_s(1.0, 4.0, 0.0);
+        let v1 = (1.327_124_400_18e11_f64 / 149_597_870.7).sqrt();
+        let v2 = v1 / 2.0;
+        assert!(
+            (edel_coplanar - (v1 - v2)).abs() < 1e-9,
+            "coplanar Edelbaum dV should equal |v1 - v2|, got {edel_coplanar}"
+        );
+
+        let catalog = bootstrap_catalog();
+        // Large intermediate apoapsis (10x) reveals Hoelker-Silber bi-elliptic advantage at outer-system targets
+        let audit = compute_mission_trade_thermal_audit(&catalog, None, 0.30, 0.80, 10.0);
+        assert!(audit.rows.len() >= 20);
+
+        let mars = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "mars")
+            .expect("mars trade row");
+        let jupiter = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "jupiter")
+            .expect("jupiter trade row");
+        let pluto = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "pluto")
+            .expect("pluto trade row");
+
+        // Mars: Hohmann beats Bi-Elliptic; Pluto (r_2/r_1 ~= 39.5 >> 15.58): Bi-Elliptic beats Hohmann
+        assert!(!mars.bielliptic_beats_hohmann);
+        assert!(
+            pluto.bielliptic_beats_hohmann,
+            "Pluto (a=39.5 AU) must satisfy Hoelker-Silber bi-elliptic advantage"
+        );
+        // Deep gravity well (Jupiter) yields substantial positive Oberth capture savings (> 1 km/s, >35% cut, > Mars)
+        assert!(
+            jupiter.oberth_dv_savings_km_s > 1.0
+                && jupiter.oberth_cap_low_km_s < jupiter.oberth_cap_high_km_s * 0.70,
+            "Jupiter Oberth capture savings should exceed 1.0 km/s and cut burn by >30%, got {:.3} (low={:.3}, high={:.3})",
+            jupiter.oberth_dv_savings_km_s,
+            jupiter.oberth_cap_low_km_s,
+            jupiter.oberth_cap_high_km_s
+        );
+        assert!(jupiter.oberth_dv_savings_km_s > mars.oberth_dv_savings_km_s);
+        assert!(mars.eq_sphere_temp_k > jupiter.eq_sphere_temp_k);
+        assert!(jupiter.eq_sphere_temp_k > pluto.eq_sphere_temp_k);
+
+        let csv = audit.to_csv();
+        assert_eq!(csv.lines().count(), audit.rows.len() + 1);
+        assert!(csv.contains("dv_hohmann_km_s,dv_bielliptic_km_s,bielliptic_beats_hohmann,dv_edelbaum_km_s"));
+        let json = audit.to_json_pretty().expect("serialize trade JSON");
+        let parsed: MissionTradeThermalAudit =
+            serde_json::from_str(&json).expect("deserialize trade JSON");
         assert_eq!(parsed.rows.len(), audit.rows.len());
     }
 }

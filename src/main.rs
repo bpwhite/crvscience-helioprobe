@@ -19,8 +19,9 @@
 use clap::{Parser, Subcommand};
 use eframe::egui;
 use helioprobe::astrodynamics_lab::{
-    compute_dsn_link_power_audit, compute_gravity_assist, compute_multi_target_transfer_budget,
-    compute_porkchop_grid, DsnAntennaKind, ASSIST_CANDIDATE_IDS,
+    compute_dsn_link_power_audit, compute_gravity_assist, compute_mission_trade_thermal_audit,
+    compute_multi_target_transfer_budget, compute_porkchop_grid, DsnAntennaKind,
+    ASSIST_CANDIDATE_IDS,
 };
 use helioprobe::catalog::bootstrap_catalog;
 use helioprobe::gamification::SaveDatabase;
@@ -137,6 +138,26 @@ enum Commands {
         /// NASA DSN ground-station aperture (`70m` or `34m`)
         #[arg(long, default_value = "70m")]
         dsn_antenna: String,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compare Hohmann vs. Bi-Elliptic vs. Edelbaum low-thrust delta-v, Oberth capture savings, and Stefan-Boltzmann radiative thermal equilibrium
+    MissionTrade {
+        /// Optional target body ID (omit to audit all Solar System catalog targets)
+        target_id: Option<String>,
+        /// Spacecraft solar absorptivity alpha_s (`0.05..=1.0`, default `0.30` MLI/OSR)
+        #[arg(long, default_value_t = 0.30)]
+        alpha_s: f64,
+        /// Spacecraft thermal IR emissivity epsilon_ir (`0.05..=1.0`, default `0.80`)
+        #[arg(long, default_value_t = 0.80)]
+        epsilon_ir: f64,
+        /// Bi-elliptic intermediate apoapsis multiplier relative to max(r_1, r_2)
+        #[arg(long, default_value_t = 3.0)]
+        bielliptic_mult: f64,
         /// Output format (`table`, `json`, or `csv`)
         #[arg(long, default_value = "table")]
         format: String,
@@ -430,6 +451,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{rendered}");
                 }
             }
+            Commands::MissionTrade {
+                target_id,
+                alpha_s,
+                epsilon_ir,
+                bielliptic_mult,
+                format,
+                output,
+            } => {
+                let catalog = bootstrap_catalog();
+                let audit = compute_mission_trade_thermal_audit(
+                    &catalog,
+                    target_id.as_deref(),
+                    alpha_s,
+                    epsilon_ir,
+                    bielliptic_mult,
+                );
+                if audit.rows.is_empty() {
+                    return Err(format!(
+                        "No Solar System target matched {:?}",
+                        target_id.unwrap_or_else(|| "all".into())
+                    )
+                    .into());
+                }
+                let rendered = match format.trim().to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    _ => audit.format_table(),
+                };
+                if let Some(ref out_path) = output {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(out_path, &rendered)?;
+                    println!(
+                        "Wrote Mission Trade & Radiative Thermal Audit ({}) to {}",
+                        format,
+                        out_path.display()
+                    );
+                } else {
+                    println!("{rendered}");
+                }
+            }
             Commands::Slots => {
                 let db = SaveDatabase::open(&cli.db)?;
                 let slots = db.list_slots()?;
@@ -634,6 +699,44 @@ mod tests {
                 assert_eq!(dsn_antenna, "34m");
                 assert_eq!(format, "csv");
                 assert_eq!(output, Some(PathBuf::from("exports/europa_dsn.csv")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_mission_trade_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "helioprobe",
+            "mission-trade",
+            "pluto",
+            "--alpha-s",
+            "0.25",
+            "--epsilon-ir",
+            "0.85",
+            "--bielliptic-mult",
+            "8.0",
+            "--format",
+            "json",
+            "--output",
+            "exports/pluto_trade.json",
+        ])
+        .expect("clap parses mission-trade");
+        match parsed.command {
+            Some(Commands::MissionTrade {
+                target_id,
+                alpha_s,
+                epsilon_ir,
+                bielliptic_mult,
+                format,
+                output,
+            }) => {
+                assert_eq!(target_id.as_deref(), Some("pluto"));
+                assert!((alpha_s - 0.25).abs() < 1e-6);
+                assert!((epsilon_ir - 0.85).abs() < 1e-6);
+                assert!((bielliptic_mult - 8.0).abs() < 1e-6);
+                assert_eq!(format, "json");
+                assert_eq!(output, Some(PathBuf::from("exports/pluto_trade.json")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }
