@@ -20,8 +20,9 @@
 
 use crate::astrodynamics_lab::{
     compute_dsn_link_power_audit, compute_gravity_assist, compute_mission_trade_thermal_audit,
-    compute_multi_target_transfer_budget, compute_porkchop_grid_with_offsets,
-    compute_tsiolkovsky_mass_budget, DsnAntennaKind, PorkchopGrid, ASSIST_CANDIDATE_IDS,
+    compute_multi_target_transfer_budget, compute_orbit_environment_audit,
+    compute_porkchop_grid_with_offsets, compute_tsiolkovsky_mass_budget, DsnAntennaKind,
+    PorkchopGrid, ASSIST_CANDIDATE_IDS,
 };
 use crate::catalog::{bootstrap_catalog, BodyCategory, CelestialBody, ScanBand};
 use crate::gamification::{AchievementDef, CampaignState, SaveDatabase, ACHIEVEMENTS};
@@ -2348,6 +2349,9 @@ impl HelioProbeApp {
                                 if ui.small_button("Trade & Thermal JSON...").clicked() {
                                     self.export_mission_trade_file(&catalog, false);
                                 }
+                                if ui.small_button("Orbit J2/Rad CSV...").clicked() {
+                                    self.export_orbit_env_file(&catalog, true);
+                                }
                             });
                             if let Some(row) = compute_mission_trade_thermal_audit(
                                 &catalog,
@@ -2370,6 +2374,31 @@ impl HelioProbeApp {
                                     row.oberth_dv_savings_km_s,
                                     row.eq_sphere_temp_k,
                                     row.thermal_regime,
+                                ));
+                            }
+                            if let Some(env_row) = compute_orbit_environment_audit(
+                                &catalog,
+                                Some(&target.id),
+                                0.35,
+                                90.0,
+                                2.54,
+                            )
+                            .rows
+                            .into_iter()
+                            .next()
+                            {
+                                let sso_txt = env_row
+                                    .sso_inclination_deg
+                                    .map_or_else(|| "N/A".to_string(), |v| format!("{v:.1} deg"));
+                                ui.small(format!(
+                                    "Orbit Env ({} @ 0.35R) | T {:.0} min | SSO {} | Max Ecl {:.1}% ({:.0} min) | TID {:.1} krad/yr ({})",
+                                    env_row.target_name,
+                                    env_row.orbit_period_min,
+                                    sso_txt,
+                                    env_row.max_eclipse_fraction * 100.0,
+                                    env_row.max_eclipse_min,
+                                    env_row.tid_krad_per_yr,
+                                    env_row.radiation_class,
                                 ));
                             }
                         }
@@ -3592,6 +3621,34 @@ impl HelioProbeApp {
         }
     }
 
+    fn export_orbit_env_file(&mut self, catalog: &[CelestialBody], as_csv: bool) {
+        let audit = compute_orbit_environment_audit(catalog, None, 0.35, 90.0, 2.54);
+        let ext = if as_csv { "csv" } else { "json" };
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Export Planetary Orbit J2, SSO, Eclipse & Radiation Audit")
+            .add_filter(if as_csv { "CSV Audit" } else { "JSON Audit" }, &[ext])
+            .set_file_name(format!("helioprobe_orbit_environment_audit.{ext}"))
+            .save_file()
+        {
+            let content = if as_csv {
+                Ok(audit.to_csv())
+            } else {
+                audit.to_json_pretty()
+            };
+            match content.and_then(|body| {
+                std::fs::write(&path, body).map_err(|e| format!("Failed to write file: {e}"))
+            }) {
+                Ok(()) => self.set_toast(format!(
+                    "Exported Planetary Orbit Environment Audit {} ({} targets) -> {}",
+                    ext.to_ascii_uppercase(),
+                    audit.rows.len(),
+                    path.display()
+                )),
+                Err(e) => self.set_toast(format!("Orbit environment export failed: {e}")),
+            }
+        }
+    }
+
     fn build_palette_entries(&self, catalog: &[CelestialBody]) -> Vec<HelioPaletteEntry> {
         let mut entries = vec![
             HelioPaletteEntry {
@@ -3744,6 +3801,18 @@ impl HelioProbeApp {
             },
             HelioPaletteEntry {
                 category: "Export",
+                title: "Export Planetary Orbit J2, SSO, Eclipse & Radiation Audit CSV...".into(),
+                subtitle: "Brouwer-Kozai J2 nodal/apsidal precession, Sun-Synchronous inclination, eclipse & TID dose CSV".into(),
+                action: HelioPaletteAction::ExportOrbitEnvCsv,
+            },
+            HelioPaletteEntry {
+                category: "Export",
+                title: "Export Planetary Orbit J2, SSO, Eclipse & Radiation Audit JSON...".into(),
+                subtitle: "Science-orbit J2 perturbations, Hill stability, eclipse battery sizing & radiation vault audit JSON".into(),
+                action: HelioPaletteAction::ExportOrbitEnvJson,
+            },
+            HelioPaletteEntry {
+                category: "Export",
                 title: "Export Campaign Save JSON...".into(),
                 subtitle: "Write portable JSON campaign state to disk".into(),
                 action: HelioPaletteAction::ExportCampaignJson,
@@ -3850,6 +3919,12 @@ impl HelioProbeApp {
             }
             HelioPaletteAction::ExportMissionTradeJson => {
                 self.export_mission_trade_file(catalog, false);
+            }
+            HelioPaletteAction::ExportOrbitEnvCsv => {
+                self.export_orbit_env_file(catalog, true);
+            }
+            HelioPaletteAction::ExportOrbitEnvJson => {
+                self.export_orbit_env_file(catalog, false);
             }
             HelioPaletteAction::ExportCampaignJson => {
                 if let Some(path) = rfd::FileDialog::new()
@@ -4009,6 +4084,8 @@ enum HelioPaletteAction {
     ExportLinkBudgetJson,
     ExportMissionTradeCsv,
     ExportMissionTradeJson,
+    ExportOrbitEnvCsv,
+    ExportOrbitEnvJson,
     ExportCampaignJson,
     QuickSave,
 }

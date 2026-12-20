@@ -1267,3 +1267,29 @@ fn renderer_3d_sun_lighting_ring_obliquity_and_eccentric_anomaly_sampling() {
         pts[1].length()
     );
 }
+
+#[test]
+fn orbit_environment_audit_integration_covers_catalog_and_formats_outputs() {
+    use helioprobe::astrodynamics_lab::compute_orbit_environment_audit;
+
+    let catalog = bootstrap_catalog();
+    let audit = compute_orbit_environment_audit(&catalog, None, 0.35, 98.0, 2.54);
+    assert!(audit.rows.len() >= 18);
+    for row in &audit.rows {
+        assert!(row.orbit_period_min > 0.0 && row.orbit_period_min.is_finite());
+        assert!(row.circular_vel_km_s > 0.0 && row.circular_vel_km_s.is_finite());
+        assert!((0.0..=0.5).contains(&row.max_eclipse_fraction));
+        assert!(row.battery_wh_per_100w >= 0.0 && row.battery_wh_per_100w.is_finite());
+        assert!(row.tid_krad_per_yr > 0.0 && row.tid_krad_per_yr.is_finite());
+    }
+    let table = audit.format_table();
+    assert!(table.contains("HelioProbe Planetary Orbit J2, SSO, Eclipse & Radiation Audit"));
+    assert!(table.contains("Mars"));
+    assert!(table.contains("Europa"));
+
+    let single = compute_orbit_environment_audit(&catalog, Some("saturn"), 0.50, 88.0, 4.0);
+    assert_eq!(single.rows.len(), 1);
+    assert_eq!(single.rows[0].target_id, "saturn");
+    assert!(single.rows[0].sso_inclination_deg.is_some());
+    assert!(single.rows[0].nodal_precession_deg_day.is_finite());
+}

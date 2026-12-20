@@ -1626,6 +1626,380 @@ impl DsnLinkPowerAudit {
     }
 }
 
+/// Planetary/lunar zonal oblateness harmonic `J_2` from NASA NSSDCA / JPL SSD gravity models.
+pub fn body_j2_harmonic(body_id: &str) -> f64 {
+    match body_id.trim().to_ascii_lowercase().as_str() {
+        "earth" => 1.082_626_68e-3,
+        "mars" => 1.960_45e-3,
+        "jupiter" => 1.469_643e-2,
+        "saturn" => 1.629_071e-2,
+        "uranus" => 3.510_68e-3,
+        "neptune" => 3.408_43e-3,
+        "venus" => 4.458e-6,
+        "mercury" => 5.03e-5,
+        "moon" => 2.032_6e-4,
+        "io" => 1.845_9e-3,
+        "europa" => 4.355e-4,
+        "ganymede" => 1.275e-4,
+        "callisto" => 3.27e-5,
+        "titan" => 3.309e-5,
+        "enceladus" => 5.435e-3,
+        "ceres" => 1.18e-2,
+        "vesta" => 3.18e-2,
+        _ => 0.0,
+    }
+}
+
+/// Computes exact Brouwer-Kozai secular `J_2` nodal precession (`dOmega/dt`, deg/day)
+/// and apsidal precession (`domega/dt`, deg/day) for a circular orbit of radius `r_km`
+/// around a body of equatorial radius `radius_km`, gravitational parameter `gm_km3_s2`,
+/// oblateness harmonic `j2`, and inclination `inc_deg`.
+pub fn j2_secular_precession_deg_per_day(
+    r_km: f64,
+    radius_km: f64,
+    gm_km3_s2: f64,
+    j2: f64,
+    inc_deg: f64,
+) -> (f64, f64) {
+    if r_km <= radius_km * 0.5 || gm_km3_s2 <= 0.0 || j2.abs() <= 1e-12 {
+        return (0.0, 0.0);
+    }
+    let n_rad_s = (gm_km3_s2 / (r_km * r_km * r_km)).sqrt();
+    let re_over_r_sq = (radius_km / r_km).powi(2);
+    let factor_rad_s = n_rad_s * j2 * re_over_r_sq;
+    let cos_i = inc_deg.to_radians().cos();
+    let rad_s_to_deg_day = (180.0 / PI) * 86_400.0;
+    let nodal_deg_day = -1.5 * factor_rad_s * cos_i * rad_s_to_deg_day;
+    let apsidal_deg_day = 0.75 * factor_rad_s * (5.0 * cos_i * cos_i - 1.0) * rad_s_to_deg_day;
+    (nodal_deg_day, apsidal_deg_day)
+}
+
+/// Solves for the exact Sun-Synchronous Orbit (SSO) inclination in degrees where
+/// `dOmega/dt == +2*pi / T_helio`. Returns `None` if `J_2` is too weak to achieve SSO at `r_km`.
+pub fn sun_synchronous_inclination_deg(
+    r_km: f64,
+    radius_km: f64,
+    gm_km3_s2: f64,
+    j2: f64,
+    helio_period_days: f64,
+) -> Option<f64> {
+    if r_km <= radius_km || gm_km3_s2 <= 0.0 || j2 <= 1e-9 || helio_period_days <= 1.0 {
+        return None;
+    }
+    let n_rad_s = (gm_km3_s2 / (r_km * r_km * r_km)).sqrt();
+    let denom = 1.5 * n_rad_s * j2 * (radius_km / r_km).powi(2);
+    if denom <= 1e-15 {
+        return None;
+    }
+    let omega_sun_rad_s = TAU / (helio_period_days * 86_400.0);
+    let cos_i = -omega_sun_rad_s / denom;
+    if (-1.0..=1.0).contains(&cos_i) {
+        Some(cos_i.acos().to_degrees())
+    } else {
+        None
+    }
+}
+
+/// Exact worst-case (`beta = 0 deg`) cylindrical umbra eclipse fraction `arcsin(R_body / r_orbit) / pi`.
+pub fn cylindrical_eclipse_fraction(radius_km: f64, orbit_radius_km: f64) -> f64 {
+    if orbit_radius_km <= radius_km || radius_km <= 0.0 {
+        return 0.5;
+    }
+    (radius_km / orbit_radius_km).clamp(0.0, 1.0).asin() / PI
+}
+
+/// Estimates annual Total Ionizing Dose (`krad(Si)/yr`) behind `shield_mm_al` spherical aluminum
+/// shielding combining trapped magnetospheric belts, bremsstrahlung, SEP, and galactic cosmic rays.
+pub fn estimate_orbit_tid_krad_per_yr(
+    body_id: &str,
+    helio_r_au: f64,
+    orbit_radii: f64,
+    shield_mm_al: f64,
+) -> (f64, &'static str) {
+    let t_mm = shield_mm_al.clamp(0.5, 40.0);
+    let r_au = helio_r_au.max(0.25);
+    let r_mult = orbit_radii.max(1.02);
+
+    // Reference unshielded components calibrated to NASA/JPL 100-mil (2.54 mm) Al benchmarks
+    let (trap_e0, brem0) = match body_id.trim().to_ascii_lowercase().as_str() {
+        "io" => (6_200.0, 420.0),
+        "jupiter" => {
+            let belt_factor = (2.0 / r_mult).clamp(0.35, 1.6);
+            (2_200.0 * belt_factor, 180.0 * belt_factor)
+        }
+        "europa" => (1_850.0, 145.0),
+        "ganymede" => (310.0, 26.0),
+        "callisto" => (26.0, 3.0),
+        "earth" => {
+            if r_mult <= 1.25 {
+                (22.0, 1.8)
+            } else if r_mult <= 3.8 {
+                (520.0, 45.0)
+            } else {
+                (110.0, 12.0)
+            }
+        }
+        "saturn" => (85.0 * (1.8 / r_mult).clamp(0.3, 1.4), 7.5),
+        "enceladus" => (36.0, 3.2),
+        "titan" => (6.0, 0.8),
+        "uranus" => (95.0, 8.5),
+        "neptune" => (58.0, 5.2),
+        _ => (0.0, 0.0),
+    };
+
+    let sep0 = 18.0 / r_au.powf(1.35);
+    let gcr0 = 4.2;
+
+    // Exponential shielding attenuation: trapped electrons (lambda ~ 1.9 mm Al),
+    // bremsstrahlung X-rays (lambda ~ 9.5 mm Al), SEP protons (lambda ~ 3.2 mm Al), GCR (lambda ~ 22 mm Al).
+    let dose_trap = trap_e0 * (-t_mm / 1.9).exp();
+    let dose_brem = brem0 * (-t_mm / 9.5).exp();
+    let dose_sep = sep0 * (-t_mm / 3.2).exp();
+    let dose_gcr = gcr0 * (-t_mm / 22.0).exp();
+    let tid = (dose_trap + dose_brem + dose_sep + dose_gcr).max(0.1);
+
+    let hardness = if tid < 15.0 {
+        "Standard COTS / Rad-Tolerant (<15 krad/yr)"
+    } else if tid < 100.0 {
+        "Rad-Hard Avionics (15-100 krad/yr)"
+    } else if tid < 300.0 {
+        "Spot-Shielded Deep-Space (100-300 krad/yr)"
+    } else {
+        "Ti/Ta Vault-Shielded Juno/Clipper Class (>300 krad/yr)"
+    };
+    (tid, hardness)
+}
+
+/// Planetary science-orbit environment row: Keplerian period, Hill stability, Brouwer-Kozai J2
+/// precession, Sun-Synchronous feasibility, worst-case cylindrical eclipse, and TID radiation dose.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrbitEnvironmentRow {
+    pub target_id: String,
+    pub target_name: String,
+    pub category: String,
+    pub radius_km: f64,
+    pub orbit_altitude_km: f64,
+    pub orbit_radius_km: f64,
+    pub circular_vel_km_s: f64,
+    pub orbit_period_min: f64,
+    pub hill_radius_km: f64,
+    pub orbit_hill_ratio: f64,
+    pub hill_stable: bool,
+    pub j2_harmonic: f64,
+    pub nodal_precession_deg_day: f64,
+    pub apsidal_precession_deg_day: f64,
+    pub sso_inclination_deg: Option<f64>,
+    pub max_eclipse_fraction: f64,
+    pub max_eclipse_min: f64,
+    pub battery_wh_per_100w: f64,
+    pub tid_krad_per_yr: f64,
+    pub radiation_class: String,
+}
+
+/// Structured planetary orbit perturbation, eclipse, and radiation environment audit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrbitEnvironmentAudit {
+    pub altitude_radii: f64,
+    pub inclination_deg: f64,
+    pub shield_mm_al: f64,
+    pub rows: Vec<OrbitEnvironmentRow>,
+}
+
+/// Computes circular science-orbit mechanics, Brouwer-Kozai `J_2` nodal/apsidal precession,
+/// Sun-Synchronous Orbit (SSO) feasibility, cylindrical umbra eclipse duty cycle, Hill-sphere
+/// stability, and shielded Total Ionizing Dose (`krad(Si)/yr`) across Solar System targets.
+pub fn compute_orbit_environment_audit(
+    catalog: &[CelestialBody],
+    target_id: Option<&str>,
+    altitude_radii: f64,
+    inclination_deg: f64,
+    shield_mm_al: f64,
+) -> OrbitEnvironmentAudit {
+    let alt_r = altitude_radii.clamp(0.05, 5.0);
+    let inc = inclination_deg.clamp(0.0, 180.0);
+    let shield = shield_mm_al.clamp(0.5, 40.0);
+    let filter_key = target_id.map(|s| s.trim().to_ascii_lowercase());
+
+    let mut rows = Vec::new();
+    for body in catalog {
+        if let Some(ref key) = filter_key {
+            if body.id != *key {
+                continue;
+            }
+        } else if matches!(
+            body.category,
+            BodyCategory::Star
+                | BodyCategory::Exoplanet
+                | BodyCategory::Nebula
+                | BodyCategory::LagrangePoint
+        ) {
+            continue;
+        }
+        if body.distance_ly > 0.0 || body.radius_km <= 1.0 || body.mass_10e24_kg <= 0.0 {
+            continue;
+        }
+
+        let gm = body.gm_km3_s2();
+        let r_body = body.radius_km.max(1.0);
+        let alt_km = r_body * alt_r;
+        let r_orbit = r_body + alt_km;
+        let v_circ = (gm / r_orbit).sqrt();
+        let period_min = TAU * (r_orbit.powi(3) / gm).sqrt() / 60.0;
+
+        let parent_body = body
+            .parent_id
+            .as_deref()
+            .and_then(|pid| catalog.iter().find(|b| b.id == pid));
+        let (helio_r_au, helio_period_days, hill_radius_km) = if let Some(parent) = parent_body {
+            let a_moon_km = (body.semi_major_axis_au * AU_KM).max(r_orbit * 2.0);
+            let mu_parent = parent.gm_km3_s2().max(1.0);
+            let r_hill =
+                a_moon_km * (1.0 - body.eccentricity.clamp(0.0, 0.95)) * (gm / (3.0 * mu_parent)).cbrt();
+            (
+                parent.semi_major_axis_au.max(0.2),
+                parent.orbital_period_days.max(30.0),
+                r_hill,
+            )
+        } else {
+            let a_km = (body.semi_major_axis_au * AU_KM).max(AU_KM * 0.2);
+            let r_hill =
+                a_km * (1.0 - body.eccentricity.clamp(0.0, 0.95)) * (gm / (3.0 * GM_SUN_KM3_S2)).cbrt();
+            let t_days = if body.orbital_period_days > 1.0 {
+                body.orbital_period_days
+            } else {
+                365.25636 * body.semi_major_axis_au.max(0.2).powf(1.5)
+            };
+            (body.semi_major_axis_au.max(0.2), t_days, r_hill)
+        };
+
+        let orbit_hill_ratio = r_orbit / hill_radius_km.max(1.0);
+        let hill_stable = orbit_hill_ratio < 0.50;
+
+        let j2 = body_j2_harmonic(&body.id);
+        let (nodal_deg_day, apsidal_deg_day) =
+            j2_secular_precession_deg_per_day(r_orbit, r_body, gm, j2, inc);
+        let sso_inclination_deg =
+            sun_synchronous_inclination_deg(r_orbit, r_body, gm, j2, helio_period_days);
+
+        let max_eclipse_fraction = cylindrical_eclipse_fraction(r_body, r_orbit);
+        let max_eclipse_min = max_eclipse_fraction * period_min;
+        // Battery capacity per 100 W bus load at 85% discharge efficiency and 40% depth-of-discharge
+        let battery_wh_per_100w = 100.0 * (max_eclipse_min / 60.0) / (0.85 * 0.40);
+
+        let (tid_krad_per_yr, rad_class) =
+            estimate_orbit_tid_krad_per_yr(&body.id, helio_r_au, 1.0 + alt_r, shield);
+
+        rows.push(OrbitEnvironmentRow {
+            target_id: body.id.clone(),
+            target_name: body.name.clone(),
+            category: format!("{:?}", body.category),
+            radius_km: r_body,
+            orbit_altitude_km: alt_km,
+            orbit_radius_km: r_orbit,
+            circular_vel_km_s: v_circ,
+            orbit_period_min: period_min,
+            hill_radius_km,
+            orbit_hill_ratio,
+            hill_stable,
+            j2_harmonic: j2,
+            nodal_precession_deg_day: nodal_deg_day,
+            apsidal_precession_deg_day: apsidal_deg_day,
+            sso_inclination_deg,
+            max_eclipse_fraction,
+            max_eclipse_min,
+            battery_wh_per_100w,
+            tid_krad_per_yr,
+            radiation_class: rad_class.to_string(),
+        });
+    }
+
+    OrbitEnvironmentAudit {
+        altitude_radii: alt_r,
+        inclination_deg: inc,
+        shield_mm_al: shield,
+        rows,
+    }
+}
+
+impl OrbitEnvironmentAudit {
+    pub fn to_json_pretty(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(self)
+            .map_err(|e| format!("Failed to serialize orbit environment audit JSON: {e}"))
+    }
+
+    pub fn to_csv(&self) -> String {
+        let mut out = String::from(
+            "target_id,target_name,category,radius_km,orbit_altitude_km,orbit_radius_km,circular_vel_km_s,orbit_period_min,hill_radius_km,orbit_hill_ratio,hill_stable,j2_harmonic,nodal_precession_deg_day,apsidal_precession_deg_day,sso_inclination_deg,max_eclipse_fraction,max_eclipse_min,battery_wh_per_100w,tid_krad_per_yr,radiation_class\n",
+        );
+        for r in &self.rows {
+            let sso_str = r
+                .sso_inclination_deg
+                .map_or_else(String::new, |v| format!("{v:.3}"));
+            out.push_str(&format!(
+                "{},\"{}\",{},{:.2},{:.2},{:.2},{:.4},{:.2},{:.1},{:.6},{},{:.8},{:.5},{:.5},{},{:.5},{:.2},{:.2},{:.3},\"{}\"\n",
+                r.target_id,
+                r.target_name.replace('"', "\"\""),
+                r.category,
+                r.radius_km,
+                r.orbit_altitude_km,
+                r.orbit_radius_km,
+                r.circular_vel_km_s,
+                r.orbit_period_min,
+                r.hill_radius_km,
+                r.orbit_hill_ratio,
+                r.hill_stable,
+                r.j2_harmonic,
+                r.nodal_precession_deg_day,
+                r.apsidal_precession_deg_day,
+                sso_str,
+                r.max_eclipse_fraction,
+                r.max_eclipse_min,
+                r.battery_wh_per_100w,
+                r.tid_krad_per_yr,
+                r.radiation_class,
+            ));
+        }
+        out
+    }
+
+    pub fn format_table(&self) -> String {
+        let mut out = format!(
+            "HelioProbe Planetary Orbit J2, SSO, Eclipse & Radiation Audit | alt={:.2} R | inc={:.1} deg | shield={:.2} mm Al\n\
+             {:<16} {:>8} {:>7} {:>8} {:>7} {:>8} {:>9} {:<32}\n\
+             {}\n",
+            self.altitude_radii,
+            self.inclination_deg,
+            self.shield_mm_al,
+            "Target",
+            "T(min)",
+            "v_c",
+            "SSO(deg)",
+            "Ecl(%)",
+            "r/R_Hill",
+            "TID/yr",
+            "Radiation Class",
+            "-".repeat(106)
+        );
+        for r in &self.rows {
+            let sso = r
+                .sso_inclination_deg
+                .map_or_else(|| "     N/A".to_string(), |v| format!("{v:>8.2}"));
+            out.push_str(&format!(
+                "{:<16} {:>8.1} {:>7.2} {} {:>6.1}% {:>8.4} {:>9.1} {:<32}\n",
+                r.target_name.chars().take(16).collect::<String>(),
+                r.orbit_period_min,
+                r.circular_vel_km_s,
+                sso,
+                r.max_eclipse_fraction * 100.0,
+                r.orbit_hill_ratio,
+                r.tid_krad_per_yr,
+                r.radiation_class.chars().take(32).collect::<String>(),
+            ));
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1799,6 +2173,84 @@ mod tests {
         let json = audit.to_json_pretty().expect("serialize trade JSON");
         let parsed: MissionTradeThermalAudit =
             serde_json::from_str(&json).expect("deserialize trade JSON");
+        assert_eq!(parsed.rows.len(), audit.rows.len());
+    }
+
+    #[test]
+    fn orbit_environment_audit_verifies_earth_sso_eclipse_hill_and_radiation_belts() {
+        // Exact Earth 600 km circular Sun-Synchronous Orbit inclination (~97.79 deg)
+        let sso_earth_600 = sun_synchronous_inclination_deg(
+            6378.137 + 600.0,
+            6378.137,
+            398_600.4418,
+            body_j2_harmonic("earth"),
+            365.25636,
+        )
+        .expect("Earth 600 km SSO must exist");
+        assert!(
+            (sso_earth_600 - 97.787).abs() < 0.05,
+            "Earth 600 km SSO inclination should be ~97.79 deg, got {sso_earth_600:.4}"
+        );
+        // Critical inclination 63.435 deg yields zero apsidal precession
+        let (_, apsidal_crit) = j2_secular_precession_deg_per_day(
+            7000.0,
+            6378.137,
+            398_600.4418,
+            body_j2_harmonic("earth"),
+            (1.0_f64 / 5.0).sqrt().acos().to_degrees(),
+        );
+        assert!(
+            apsidal_crit.abs() < 1e-10,
+            "Apsidal rate must vanish at critical inclination, got {apsidal_crit}"
+        );
+        // Exact beta=0 cylindrical eclipse at r = 2 R is arcsin(0.5)/pi = 1/6
+        let f_ecl_2r = cylindrical_eclipse_fraction(1000.0, 2000.0);
+        assert!((f_ecl_2r - (1.0 / 6.0)).abs() < 1e-12);
+
+        let catalog = bootstrap_catalog();
+        let audit = compute_orbit_environment_audit(&catalog, None, 0.35, 90.0, 2.54);
+        assert!(audit.rows.len() >= 18, "expected >= 18 Solar System bodies");
+
+        let mars = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "mars")
+            .expect("mars orbit row");
+        let europa = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "europa")
+            .expect("europa orbit row");
+        let venus = audit
+            .rows
+            .iter()
+            .find(|r| r.target_id == "venus")
+            .expect("venus orbit row");
+
+        assert!(mars.sso_inclination_deg.is_some(), "Mars must support SSO");
+        assert!(venus.sso_inclination_deg.is_none(), "Venus J2 is too small for SSO");
+        assert!(mars.hill_stable && europa.hill_stable);
+        assert!(
+            europa.tid_krad_per_yr > 300.0 && europa.radiation_class.contains("Vault"),
+            "Europa must require vault shielding (>300 krad/yr), got {:.1} ({})",
+            europa.tid_krad_per_yr,
+            europa.radiation_class
+        );
+        assert!(
+            mars.tid_krad_per_yr < 20.0 && mars.tid_krad_per_yr < europa.tid_krad_per_yr * 0.05,
+            "Mars TID should be far below Europa belt dose"
+        );
+        // Increasing Al shielding reduces TID strictly
+        let (tid_thin, _) = estimate_orbit_tid_krad_per_yr("europa", 5.2, 1.35, 2.0);
+        let (tid_thick, _) = estimate_orbit_tid_krad_per_yr("europa", 5.2, 1.35, 10.0);
+        assert!(tid_thick < tid_thin * 0.4);
+
+        let csv = audit.to_csv();
+        assert_eq!(csv.lines().count(), audit.rows.len() + 1);
+        assert!(csv.contains("j2_harmonic,nodal_precession_deg_day,apsidal_precession_deg_day,sso_inclination_deg"));
+        let json = audit.to_json_pretty().expect("serialize orbit env JSON");
+        let parsed: OrbitEnvironmentAudit =
+            serde_json::from_str(&json).expect("deserialize orbit env JSON");
         assert_eq!(parsed.rows.len(), audit.rows.len());
     }
 }

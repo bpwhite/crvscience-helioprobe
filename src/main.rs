@@ -20,8 +20,8 @@ use clap::{Parser, Subcommand};
 use eframe::egui;
 use helioprobe::astrodynamics_lab::{
     compute_dsn_link_power_audit, compute_gravity_assist, compute_mission_trade_thermal_audit,
-    compute_multi_target_transfer_budget, compute_porkchop_grid, DsnAntennaKind,
-    ASSIST_CANDIDATE_IDS,
+    compute_multi_target_transfer_budget, compute_orbit_environment_audit, compute_porkchop_grid,
+    DsnAntennaKind, ASSIST_CANDIDATE_IDS,
 };
 use helioprobe::catalog::bootstrap_catalog;
 use helioprobe::gamification::SaveDatabase;
@@ -158,6 +158,26 @@ enum Commands {
         /// Bi-elliptic intermediate apoapsis multiplier relative to max(r_1, r_2)
         #[arg(long, default_value_t = 3.0)]
         bielliptic_mult: f64,
+        /// Output format (`table`, `json`, or `csv`)
+        #[arg(long, default_value = "table")]
+        format: String,
+        /// Optional output file path (writes stdout when omitted)
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+    /// Compute circular science-orbit Brouwer-Kozai J2 precession, Sun-Synchronous feasibility, cylindrical eclipse duty cycle, Hill stability, and shielded TID radiation dose
+    OrbitEnv {
+        /// Optional target body ID (omit to audit all planetary/lunar Solar System targets)
+        target_id: Option<String>,
+        /// Circular orbit altitude as a fraction of body radius (`0.05..=5.0`, default `0.35`)
+        #[arg(long, default_value_t = 0.35)]
+        alt_radii: f64,
+        /// Orbit inclination in degrees (`0.0..=180.0`, default `90.0` polar mapping)
+        #[arg(long, default_value_t = 90.0)]
+        inc_deg: f64,
+        /// Equivalent aluminum shielding thickness in mm (`0.5..=40.0`, default `2.54` = 100 mils)
+        #[arg(long, default_value_t = 2.54)]
+        shield_mm: f64,
         /// Output format (`table`, `json`, or `csv`)
         #[arg(long, default_value = "table")]
         format: String,
@@ -495,6 +515,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     println!("{rendered}");
                 }
             }
+            Commands::OrbitEnv {
+                target_id,
+                alt_radii,
+                inc_deg,
+                shield_mm,
+                format,
+                output,
+            } => {
+                let catalog = bootstrap_catalog();
+                let audit = compute_orbit_environment_audit(
+                    &catalog,
+                    target_id.as_deref(),
+                    alt_radii,
+                    inc_deg,
+                    shield_mm,
+                );
+                if audit.rows.is_empty() {
+                    return Err(format!(
+                        "No planetary/lunar Solar System target matched {:?}",
+                        target_id.unwrap_or_else(|| "all".into())
+                    )
+                    .into());
+                }
+                let rendered = match format.trim().to_ascii_lowercase().as_str() {
+                    "json" => audit.to_json_pretty()?,
+                    "csv" => audit.to_csv(),
+                    _ => audit.format_table(),
+                };
+                if let Some(ref out_path) = output {
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                    }
+                    std::fs::write(out_path, &rendered)?;
+                    println!(
+                        "Wrote Planetary Orbit J2, Eclipse & Radiation Audit ({}) to {}",
+                        format,
+                        out_path.display()
+                    );
+                } else {
+                    println!("{rendered}");
+                }
+            }
             Commands::Slots => {
                 let db = SaveDatabase::open(&cli.db)?;
                 let slots = db.list_slots()?;
@@ -737,6 +801,44 @@ mod tests {
                 assert!((bielliptic_mult - 8.0).abs() < 1e-6);
                 assert_eq!(format, "json");
                 assert_eq!(output, Some(PathBuf::from("exports/pluto_trade.json")));
+            }
+            other => panic!("Unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_orbit_env_subcommand() {
+        let parsed = Cli::try_parse_from([
+            "helioprobe",
+            "orbit-env",
+            "europa",
+            "--alt-radii",
+            "0.25",
+            "--inc-deg",
+            "85.0",
+            "--shield-mm",
+            "5.0",
+            "--format",
+            "csv",
+            "--output",
+            "exports/europa_orbit_env.csv",
+        ])
+        .expect("clap parses orbit-env");
+        match parsed.command {
+            Some(Commands::OrbitEnv {
+                target_id,
+                alt_radii,
+                inc_deg,
+                shield_mm,
+                format,
+                output,
+            }) => {
+                assert_eq!(target_id.as_deref(), Some("europa"));
+                assert!((alt_radii - 0.25).abs() < 1e-6);
+                assert!((inc_deg - 85.0).abs() < 1e-6);
+                assert!((shield_mm - 5.0).abs() < 1e-6);
+                assert_eq!(format, "csv");
+                assert_eq!(output, Some(PathBuf::from("exports/europa_orbit_env.csv")));
             }
             other => panic!("Unexpected command: {other:?}"),
         }
